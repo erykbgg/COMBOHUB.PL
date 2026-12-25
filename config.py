@@ -53,14 +53,14 @@ CH_LOGS_TICKET = 1585247152291192853
 
 CAT_ADMIN_STATS = 1583252768339271818
 TICKET_CATEGORIES = {
-    "unban": ("Niesłuszny ban", "Zostałeś niesłusznie zbanowany?", 1583228919316746271),
-    "report": ("Zgłoś gracza", "Pewien gracz wydaje ci się podejrzany?", 1583229693434273952),
-    "backup": ("Backup", "Chcesz otrzymać backup'a?", 1583229749432684574),
-    "recruitment": ("Rekrutacja", "2 etap rekrutacji / Pytania / Podanie", 1585011415138435332),
-    "password": ("Problem z hasłem / logowaniem", "Zgłoś problem związany z logowaniem", 1583229826309820547),
-    "payment": ("Problem z zakupem / płatnością", "Masz problem z płatnością lub zakupem?", 1583229903774552246),
-    "bug": ("Pytanie / Błąd", "Masz pytanie lub znalazłeś błąd na serwerze?", 1583229933235216464),
-    "other": ("Inne", "Inna sprawa wymagająca pomocy administratora", 1583229994254082079),
+    "unban": ("Niesłuszny ban", "Zostałeś niesłusznie zbanowany?", "⚖️", 1583228919316746271),
+    "report": ("Zgłoś gracza", "Pewien gracz wydaje ci się podejrzany?", "🚨", 1583229693434273952),
+    "backup": ("Backup", "Chcesz otrzymać backup'a?", "📦", 1583229749432684574),
+    "recruitment": ("Rekrutacja", "2 etap rekrutacji / Pytania / Podanie", "📋", 1585011415138435332),
+    "password": ("Problem z hasłem / logowaniem", "Zgłoś problem związany z logowaniem", "🔑", 1583229826309820547),
+    "payment": ("Problem z zakupem / płatnością", "Masz problem z płatnością lub zakupem?", "💳", 1583229903774552246),
+    "bug": ("Pytanie / Błąd", "Masz pytanie lub znalazłeś błąd na serwerze?", "🐛", 1583229933235216464),
+    "other": ("Inne", "Inna sprawa wymagająca pomocy administratora", "💬", 1583229994254082079),
 }
 
 ROLE_MEDIA_PLAYER = _env_int("ROLE_MEDIA_PLAYER", 1583779858331340840)
@@ -96,7 +96,7 @@ BANNED_DOMAINS = [
     "http://", "https://", "www.", "discord.gg/", "discord.com/invite/", "discordapp.com/invite/",
     ".pl", ".com", ".net", ".org", ".gg", ".xyz", ".info", ".biz", ".io", ".co", ".me", ".tv",
     ".cc", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".top", ".site", ".online", ".store", ".shop",
-    ".live", ".stream", ".gg", ".ly", ".gl", ".be", ".to", ".fm", ".am", ".eu", ".de", ".uk", ".us",
+    ".live", ".stream", ".ly", ".gl", ".be", ".to", ".fm", ".am", ".eu", ".de", ".uk", ".us",
     ".ru", ".cn", ".jp", ".kr", ".br", ".fr", ".es", ".it", ".nl", ".cz", ".sk", ".ua", ".ro",
     "bit.ly", "tinyurl.com", "cutt.ly", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "adf.ly",
     "rebrand.ly", "shorturl.at", "rb.gy", "linktr.ee", "steamcommunity.com", "roblox.com",
