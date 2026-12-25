@@ -8,18 +8,18 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_6 as cfg
+    import config_7 as cfg
 except ImportError:
     try:
-        import config_5 as cfg
+        import config_6 as cfg
     except ImportError:
         import config as cfg
 
 try:
-    import db_6 as db
+    import db_7 as db
 except ImportError:
     try:
-        import db_5 as db
+        import db_6 as db
     except ImportError:
         import db
 
@@ -30,6 +30,7 @@ intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 _sync_lock = asyncio.Lock()
+_role_log_buffer: dict[tuple[int, int], dict] = {}
 
 
 def connect_db():
@@ -193,6 +194,32 @@ async def build_media_changelog_embed(conn, now: datetime.datetime) -> discord.E
     )
     embed.set_footer(text=f"Reset codziennie 00:00 • {now.strftime('%d.%m.%Y')}")
     return embed
+
+
+async def rebalance_staff_ranks(conn, target_user_id: int, desired_rank: int):
+    cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
+    rows = list(await cur.fetchall())
+    uids = [r[0] for r in rows]
+    if target_user_id not in uids:
+        uids.append(target_user_id)
+    uids.remove(target_user_id)
+    pos = max(0, min(len(uids), desired_rank - 1))
+    uids.insert(pos, target_user_id)
+
+    pts_map = {r[0]: r[1] for r in rows}
+    target_pts = pts_map.get(target_user_id, 0)
+    # Upewniamy się, że kolejność po ORDER BY weekly_points DESC zgadza się z zadanym miejscem
+    new_pts: dict[int, int] = {}
+    prev = None
+    for idx, uid in enumerate(uids):
+        base = target_pts if uid == target_user_id else pts_map.get(uid, 0)
+        if prev is not None and base >= prev:
+            base = max(0, prev - 1)
+        new_pts[uid] = base
+        prev = base
+
+    for uid, pts in new_pts.items():
+        await conn.execute("UPDATE staff_stats SET weekly_points = ? WHERE user_id = ?", (pts, uid))
 
 
 # ---------------- WERYFIKACJA ----------------
@@ -679,7 +706,7 @@ class MediaAppView(discord.ui.View):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko Administracja Media może zarządzać podaniami.", ephemeral=True)
             return
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
         await interaction.response.defer(ephemeral=False)
 
@@ -697,32 +724,41 @@ class MediaAppView(discord.ui.View):
             stage_name, cat_id, role_id = cfg.MEDIA_STAGES[new_idx]
 
             role_warn = ""
-            member = interaction.guild.get_member(user_id) if interaction.guild else None
-            if member and interaction.guild:
+            member = interaction.guild.get_member(user_id)
+            if member is None:
                 try:
-                    for _, _, r_id in cfg.MEDIA_STAGES:
-                        if r_id:
-                            role_obj = interaction.guild.get_role(r_id)
-                            if role_obj and role_obj in member.roles:
-                                await member.remove_roles(role_obj, reason="Zmiana etapu podania")
+                    member = await interaction.guild.fetch_member(user_id)
+                except discord.HTTPException:
+                    member = None
+
+            if member:
+                try:
+                    to_remove = [
+                        interaction.guild.get_role(r_id)
+                        for _, _, r_id in cfg.MEDIA_STAGES
+                        if r_id and r_id != role_id and interaction.guild.get_role(r_id) in member.roles
+                    ]
+                    if to_remove:
+                        await member.remove_roles(*[r for r in to_remove if r], reason="Zmiana etapu podania")
                     if role_id:
                         target_role = interaction.guild.get_role(role_id)
-                        if target_role:
+                        if target_role and target_role not in member.roles:
                             await member.add_roles(target_role, reason="Zmiana etapu podania")
                 except discord.Forbidden:
-                    role_warn = " (Uwaga: brak uprawnień do zmiany ról — sprawdź hierarchię rangi bota.)"
+                    role_warn = " (Brak uprawnień do zmiany ról — przesuń rolę bota wyżej w ustawieniach serwera.)"
 
             safe_nick = "".join(c for c in nick.lower() if c.isalnum() or c in "_-")[:18] or (member.name[:12] if member else "gracz")
             new_name = f"podanie-{safe_nick}" if new_idx == 0 else f"{stage_name.lower().replace(' ', '-')}-{safe_nick}"
 
-            cat = interaction.guild.get_channel(cat_id) if interaction.guild else None
+            cat = interaction.guild.get_channel(cat_id)
+            ch_warn = ""
             try:
                 if isinstance(cat, discord.CategoryChannel):
-                    await interaction.channel.edit(category=cat, name=new_name)
+                    await interaction.channel.edit(category=cat, name=new_name, sync_permissions=False)
                 else:
                     await interaction.channel.edit(name=new_name)
             except discord.Forbidden:
-                pass
+                ch_warn = " (Brak uprawnień do przenoszenia kanałów.)"
 
             await conn.execute("UPDATE media_applications SET stage_index = ? WHERE channel_id = ?", (new_idx, interaction.channel.id))
             ev = "PROMOTE" if delta > 0 else "DEMOTE"
@@ -738,7 +774,7 @@ class MediaAppView(discord.ui.View):
                 await msg.edit(embed=embed, attachments=files, view=MediaAppView())
             except discord.HTTPException:
                 pass
-        await interaction.followup.send(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}")
+        await interaction.followup.send(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}{ch_warn}")
 
     @discord.ui.button(label="Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
     async def promote(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -755,11 +791,11 @@ class MediaAppView(discord.ui.View):
             return
         if not isinstance(interaction.channel, discord.TextChannel):
             return
+        await interaction.response.send_message("🔒 Zamykam podanie...")
         async with connect_db() as conn:
             await conn.execute("UPDATE media_applications SET status = 'CLOSED' WHERE channel_id = ?", (interaction.channel.id,))
             await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_CLOSE', ?)", (interaction.channel.name,))
             await conn.commit()
-        await interaction.response.send_message("🔒 Zamykam podanie...")
         await asyncio.sleep(3)
         await interaction.channel.delete()
 
@@ -844,9 +880,10 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
 
 
 class StatyEditModal(discord.ui.Modal):
-    def __init__(self, target: discord.Member, d_msgs: int, d_closed: int, d_pct: int, w_pts: int, cal_text: str):
+    def __init__(self, target: discord.Member, d_msgs: int, d_closed: int, d_pct: int, w_pts: int, cal_text: str, desired_rank: int | None = None):
         super().__init__(title=f"Edycja statystyk — {target.display_name[:28]}")
         self.target = target
+        self.desired_rank = desired_rank
         self.tryb_msgs = discord.ui.TextInput(
             label="tryb|wiadomosci|zamkniete (np. ustaw|35|2)",
             default=f"ustaw|{d_msgs}|{d_closed}",
@@ -926,10 +963,13 @@ class StatyEditModal(discord.ui.Modal):
                    WHERE user_id = ?""",
                 (new_msgs, new_closed, new_pct, new_pts, json.dumps(cal), self.target.id),
             )
+            if self.desired_rank is not None:
+                await rebalance_staff_ranks(conn, self.target.id, self.desired_rank)
             await conn.commit()
 
+        rank_info = f", miejsce=`#{self.desired_rank}`" if self.desired_rank is not None else ""
         await interaction.response.send_message(
-            f"✅ Zapisano statystyki {self.target.mention} (`{mode}`): msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`.",
+            f"✅ Zapisano statystyki {self.target.mention} (`{mode}`): msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`{rank_info}.",
             ephemeral=True,
         )
 
@@ -991,6 +1031,53 @@ async def sync_all_staff_stat_channels(guild: discord.Guild) -> int:
     return created
 
 
+async def _flush_role_log(guild: discord.Guild, user_id: int):
+    await asyncio.sleep(1.5)
+    key = (guild.id, user_id)
+    data = _role_log_buffer.pop(key, None)
+    if not data:
+        return
+
+    log_ch = guild.get_channel(cfg.CH_LOGS_GENERAL)
+    if not isinstance(log_ch, discord.TextChannel):
+        return
+
+    member = guild.get_member(user_id)
+    added_ids = data["added"]
+    removed_ids = data["removed"]
+    if not added_ids and not removed_ids:
+        return
+
+    actor = None
+    try:
+        async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.member_role_update):
+            if entry.target and entry.target.id == user_id:
+                actor = entry.user
+                break
+    except discord.Forbidden:
+        actor = None
+
+    added_txt = ", ".join(f"<@&{rid}>" for rid in sorted(added_ids)) or "brak"
+    removed_txt = ", ".join(f"<@&{rid}>" for rid in sorted(removed_ids)) or "brak"
+
+    embed = discord.Embed(
+        title="🛡️ Zmiana ról",
+        description=(
+            f"**Użytkownik:** {member.mention if member else f'<@{user_id}>'} (`{user_id}`)\n"
+            f"**Zmienił:** {actor.mention if actor else 'nieznany / bot'}\n"
+            f"**Dodano ({len(added_ids)}):** {added_txt}\n"
+            f"**Usunięto ({len(removed_ids)}):** {removed_txt}"
+        ),
+        color=discord.Color.blurple(),
+        timestamp=now_pl(),
+    )
+    if actor:
+        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
+    if member:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    await log_ch.send(embed=embed)
+
+
 # ---------------- EVENTY ----------------
 @bot.event
 async def on_ready():
@@ -1041,18 +1128,16 @@ async def on_member_join(member: discord.Member):
 
     if member.guild.id != cfg.MAIN_GUILD_ID:
         return
-    async with connect_db() as conn:
-        await conn.execute("INSERT OR IGNORE INTO guild_counters (guild_id, join_count) VALUES (?, 0)", (member.guild.id,))
-        await conn.execute("UPDATE guild_counters SET join_count = join_count + 1 WHERE guild_id = ?", (member.guild.id,))
-        cur = await conn.execute("SELECT join_count FROM guild_counters WHERE guild_id = ?", (member.guild.id,))
-        count = (await cur.fetchone())[0]
-        await conn.commit()
 
+    member_count = member.guild.member_count or 0
     ch = member.guild.get_channel(cfg.CH_WELCOME)
     if isinstance(ch, discord.TextChannel):
         embed = discord.Embed(
             title=f"👋 {member.display_name}",
-            description=f"Witamy **{count}** gracza na naszym serwerze **COMBOHUB.PL**!\nRozgość się — ekipa i społeczność czekają na Ciebie.",
+            description=(
+                f"Witamy **{member_count}** gracza na naszym serwerze **COMBOHUB.PL**!\n"
+                "Rozgość się — ekipa i społeczność czekają na Ciebie."
+            ),
             color=discord.Color.purple(),
             timestamp=now_pl(),
         )
@@ -1072,32 +1157,17 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     added = [r for r in after.roles if r.id not in before_ids]
     removed = [r for r in before.roles if r.id not in after_ids]
     if added or removed:
-        log_ch = after.guild.get_channel(cfg.CH_LOGS_GENERAL)
-        if isinstance(log_ch, discord.TextChannel):
-            actor = None
-            try:
-                async for entry in after.guild.audit_logs(limit=3, action=discord.AuditLogAction.member_role_update):
-                    if entry.target and entry.target.id == after.id:
-                        actor = entry.user
-                        break
-            except discord.Forbidden:
-                actor = None
-
-            embed = discord.Embed(
-                title="🛡️ Zmiana ról",
-                description=(
-                    f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
-                    f"**Zmienił:** {actor.mention if actor else 'nieznany / bot'}\n"
-                    f"**Dodano ({len(added)}):** {', '.join(r.mention for r in added) or 'brak'}\n"
-                    f"**Usunięto ({len(removed)}):** {', '.join(r.mention for r in removed) or 'brak'}"
-                ),
-                color=discord.Color.blurple(),
-                timestamp=now_pl(),
-            )
-            if actor:
-                embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-            embed.set_thumbnail(url=after.display_avatar.url)
-            await log_ch.send(embed=embed)
+        key = (after.guild.id, after.id)
+        entry = _role_log_buffer.setdefault(key, {"added": set(), "removed": set(), "task": None})
+        for r in added:
+            entry["removed"].discard(r.id)
+            entry["added"].add(r.id)
+        for r in removed:
+            entry["added"].discard(r.id)
+            entry["removed"].add(r.id)
+        if entry["task"] and not entry["task"].done():
+            entry["task"].cancel()
+        entry["task"] = asyncio.create_task(_flush_role_log(after.guild, after.id))
 
     had_staff = cfg.ROLE_STAFF_MAIN in before_ids
     has_staff = cfg.ROLE_STAFF_MAIN in after_ids
@@ -1220,11 +1290,11 @@ async def sync_loop():
 
         async with connect_db() as conn:
             cur = await conn.execute(
-                "SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats"
+                "SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"
             )
             rows = await cur.fetchall()
 
-            ranked = sorted(rows, key=lambda r: r[6], reverse=True)
+            ranked = rows
             rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
             first_uid = ranked[0][0] if ranked else None
             last_uid = ranked[-1][0] if len(ranked) > 1 else None
@@ -1448,8 +1518,8 @@ async def staty_sync(interaction: discord.Interaction):
 
 
 @bot.tree.command(name="staty_edytuj", description="Otwiera okno pełnej edycji statystyk, normy i kalendarza administratora")
-@app_commands.describe(admin="Administrator do edycji")
-async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member):
+@app_commands.describe(admin="Administrator do edycji", miejsce="Opcjonalne miejsce w topce (np. 1, 2, 3)")
+async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, miejsce: int | None = None):
     if not isinstance(interaction.user, discord.Member) or not any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles):
         await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
@@ -1466,7 +1536,7 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member):
     cal = json.loads(cal_json or "[]")
     day_idx = max(0, min(30, now_pl().day - 1))
     cal_hint = f"{now_pl().day}:{cal[day_idx]}" if day_idx < len(cal) else f"{now_pl().day}:O"
-    await interaction.response.send_modal(StatyEditModal(admin, d_msgs, d_closed, d_pct, w_pts, cal_hint))
+    await interaction.response.send_modal(StatyEditModal(admin, d_msgs, d_closed, d_pct, w_pts, cal_hint, desired_rank=miejsce))
 
 
 @bot.tree.command(name="wyniki", description="Wysyła wynik rekrutacji / II etapu")
@@ -1489,6 +1559,7 @@ async def wyniki(interaction: discord.Interaction, gracz: discord.Member, status
         color = discord.Color.green()
     else:
         desc = (
+            "Podanie na 2 etap zostało **odrzucone**.\n"
             "Powodzenia następnym razem!\n"
             "Kolejne podanie możesz złożyć **za tydzień**.\n"
             f"**Uwagi:** {uwagi}"
