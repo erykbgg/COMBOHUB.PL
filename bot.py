@@ -9,21 +9,24 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_12 as cfg
+    import config_13 as cfg
 except ImportError:
     try:
-        import config_11 as cfg
+        import config_12 as cfg
     except ImportError:
         try:
-            import config_10 as cfg
+            import config_11 as cfg
         except ImportError:
             try:
-                import config_9 as cfg
+                import config_10 as cfg
             except ImportError:
                 try:
-                    import config_8 as cfg
+                    import config_9 as cfg
                 except ImportError:
-                    import config as cfg
+                    try:
+                        import config_8 as cfg
+                    except ImportError:
+                        import config as cfg
 
 try:
     import db_12 as db
@@ -1794,9 +1797,14 @@ async def panel(interaction: discord.Interaction, typ: str):
             title="🎫 TICKETY — CENTRUM POMOCY COMBOHUB.PL",
             description=(
                 "Wybierz kategorię z listy poniżej, aby otworzyć zgłoszenie.\n\n"
-                "• **Niesłuszny ban / Backup / Zgłoś gracza** — sprawy moderacyjne,\n"
-                "• **Rekrutacja** — 2 etap rekrutacji i pytania,\n"
-                "• **Hasło / Płatność / Błąd** — pomoc techniczna i sklep.\n\n"
+                "• **Niesłuszny ban** — Zostałeś niesłusznie zbanowany?\n"
+                "• **Zgłoś gracza** — Pewien gracz wydaje ci się podejrzany?\n"
+                "• **Backup** — Chcesz otrzymać backup'a?\n"
+                "• **Rekrutacja** — 2 etap rekrutacji / Pytania / Podanie\n"
+                "• **Problem z hasłem / logowaniem** — Zgłoś problem związany z logowaniem\n"
+                "• **Problem z zakupem / płatnością** — Masz problem z płatnością lub zakupem?\n"
+                "• **Pytanie / Błąd** — Masz pytanie lub znalazłeś błąd na serwerze?\n"
+                "• **Inne** — Inna sprawa wymagająca pomocy administratora\n\n"
                 "Po przejęciu ticketu przez administratora kanał przechodzi w tryb prywatny."
             ),
             color=discord.Color.purple(),
