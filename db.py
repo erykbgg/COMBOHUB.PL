@@ -30,7 +30,8 @@ async def init_db():
                 daily_closed INTEGER NOT NULL DEFAULT 0,
                 daily_norm_pct INTEGER NOT NULL DEFAULT 0,
                 weekly_points INTEGER NOT NULL DEFAULT 0,
-                calendar_json TEXT NOT NULL DEFAULT '[]'
+                calendar_json TEXT NOT NULL DEFAULT '[]',
+                last_reset_date TEXT NOT NULL DEFAULT ''
             )
         """)
         await db.execute("""
@@ -83,6 +84,7 @@ async def init_db():
             )
         """)
 
+        await _ensure_column(db, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(db, "media_applications", "message_id", "INTEGER")
         await _ensure_column(db, "media_applications", "claimed_by", "INTEGER")
         await _ensure_column(db, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
