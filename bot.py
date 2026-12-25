@@ -9,24 +9,24 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_9 as cfg
+    import config_10 as cfg
 except ImportError:
     try:
-        import config_8 as cfg
+        import config_9 as cfg
     except ImportError:
         try:
-            import config_7 as cfg
+            import config_8 as cfg
         except ImportError:
             import config as cfg
 
 try:
-    import db_9 as db
+    import db_10 as db
 except ImportError:
     try:
-        import db_8 as db
+        import db_9 as db
     except ImportError:
         try:
-            import db_7 as db
+            import db_8 as db
         except ImportError:
             import db
 
@@ -236,6 +236,24 @@ async def rebalance_staff_ranks(conn, target_user_id: int, desired_rank: int):
 
     for uid, pts in new_pts.items():
         await conn.execute("UPDATE staff_stats SET weekly_points = ? WHERE user_id = ?", (pts, uid))
+
+
+async def send_general_log(guild: discord.Guild, embed: discord.Embed, *, avatar_user: discord.abc.User | None = None):
+    ch = guild.get_channel(cfg.CH_LOGS_GENERAL)
+    if not isinstance(ch, discord.TextChannel):
+        return
+    files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=avatar_user)
+    await ch.send(embed=embed, files=files)
+
+
+async def _find_audit_actor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int) -> discord.abc.User | None:
+    try:
+        async for entry in guild.audit_logs(limit=6, action=action):
+            if entry.target and entry.target.id == target_id:
+                return entry.user
+    except discord.Forbidden:
+        return None
+    return None
 
 
 # ---------------- WERYFIKACJA ----------------
@@ -573,7 +591,7 @@ def build_media_embed(
             f"1️⃣ **Link do kanału:** {social_link}\n"
             f"2️⃣ **Średnie wyświetlenia / aktywność:** {frequency}\n"
             f"3️⃣ **Nick MC:** `{mc_nick}`\n"
-            f"4️⃣ **Wiek / opis / motywacja:**\n{extra_info}"
+            f"4️⃣ **Częstotliwość filmów/shortsów oraz live/streamów:**\n{extra_info}"
         ),
         color=discord.Color.purple(),
         timestamp=now_pl(),
@@ -597,7 +615,12 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę"):
     mc_nick = discord.ui.TextInput(label="Nick w Minecraft", required=True, max_length=32)
     social_link = discord.ui.TextInput(label="Link do kanału (YT / TikTok / Twitch)", required=True, max_length=200)
     frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", required=True, max_length=200)
-    about = discord.ui.TextInput(label="Wiek, krótko o sobie i dlaczego?", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+    about = discord.ui.TextInput(
+        label="Jak często filmy/shortsy oraz live/streamy?",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=1000,
+    )
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -646,7 +669,13 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie"):
         self.mc_nick = discord.ui.TextInput(label="Nick w Minecraft", default=mc_nick, required=True, max_length=32)
         self.social_link = discord.ui.TextInput(label="Link do kanału", default=social_link, required=True, max_length=200)
         self.frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", default=frequency, required=True, max_length=200)
-        self.extra_info = discord.ui.TextInput(label="Wiek / opis", style=discord.TextStyle.paragraph, default=extra_info, required=True, max_length=1000)
+        self.extra_info = discord.ui.TextInput(
+            label="Jak często filmy/shortsy oraz live/streamy?",
+            style=discord.TextStyle.paragraph,
+            default=extra_info,
+            required=True,
+            max_length=1000,
+        )
         for item in (self.mc_nick, self.social_link, self.frequency, self.extra_info):
             self.add_item(item)
 
@@ -1200,25 +1229,13 @@ async def _flush_role_log(guild: discord.Guild, user_id: int):
     if not data:
         return
 
-    log_ch = guild.get_channel(cfg.CH_LOGS_GENERAL)
-    if not isinstance(log_ch, discord.TextChannel):
-        return
-
     member = guild.get_member(user_id)
     added_ids = data["added"]
     removed_ids = data["removed"]
     if not added_ids and not removed_ids:
         return
 
-    actor = None
-    try:
-        async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.member_role_update):
-            if entry.target and entry.target.id == user_id:
-                actor = entry.user
-                break
-    except discord.Forbidden:
-        actor = None
-
+    actor = await _find_audit_actor(guild, discord.AuditLogAction.member_role_update, user_id)
     added_txt = ", ".join(f"<@&{rid}>" for rid in sorted(added_ids)) or "brak"
     removed_txt = ", ".join(f"<@&{rid}>" for rid in sorted(removed_ids)) or "brak"
 
@@ -1235,9 +1252,7 @@ async def _flush_role_log(guild: discord.Guild, user_id: int):
     )
     if actor:
         embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-    if member:
-        embed.set_thumbnail(url=member.display_avatar.url)
-    await log_ch.send(embed=embed)
+    await send_general_log(guild, embed, avatar_user=member)
 
 
 # ---------------- EVENTY ----------------
@@ -1310,9 +1325,114 @@ async def on_member_join(member: discord.Member):
 
 
 @bot.event
+async def on_member_remove(member: discord.Member):
+    if member.guild.id != cfg.MAIN_GUILD_ID:
+        return
+    actor = await _find_audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
+    kind = "Wyrzucono / kick" if actor else "Wyjście z serwera"
+    embed = discord.Embed(
+        title=f"🚪 {kind}",
+        description=(
+            f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
+            f"**Nick:** `{member.display_name}`\n"
+            f"**Powód / sprawca:** {actor.mention if actor else 'opuścił serwer samodzielnie'}"
+        ),
+        color=discord.Color.dark_grey(),
+        timestamp=now_pl(),
+    )
+    if actor:
+        embed.set_author(name=f"Wyrzucił: {actor.display_name}", icon_url=actor.display_avatar.url)
+    await send_general_log(member.guild, embed, avatar_user=member)
+
+
+@bot.event
+async def on_member_ban(guild: discord.Guild, user: discord.User):
+    if guild.id != cfg.MAIN_GUILD_ID:
+        return
+    actor = await _find_audit_actor(guild, discord.AuditLogAction.ban, user.id)
+    embed = discord.Embed(
+        title="🔨 Ban na serwerze",
+        description=(
+            f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
+            f"**Nałożył:** {actor.mention if actor else 'nieznany / bot'}"
+        ),
+        color=discord.Color.dark_red(),
+        timestamp=now_pl(),
+    )
+    if actor:
+        embed.set_author(name=f"Zbanował: {actor.display_name}", icon_url=actor.display_avatar.url)
+    await send_general_log(guild, embed, avatar_user=user)
+
+
+@bot.event
+async def on_member_unban(guild: discord.Guild, user: discord.User):
+    if guild.id != cfg.MAIN_GUILD_ID:
+        return
+    actor = await _find_audit_actor(guild, discord.AuditLogAction.unban, user.id)
+    embed = discord.Embed(
+        title="🔓 Odbanowano użytkownika",
+        description=(
+            f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
+            f"**Zdjął ban:** {actor.mention if actor else 'nieznany / bot'}"
+        ),
+        color=discord.Color.green(),
+        timestamp=now_pl(),
+    )
+    if actor:
+        embed.set_author(name=f"Odbanował: {actor.display_name}", icon_url=actor.display_avatar.url)
+    await send_general_log(guild, embed, avatar_user=user)
+
+
+@bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     if after.guild.id != cfg.MAIN_GUILD_ID:
         return
+
+    if before.nick != after.nick:
+        actor = await _find_audit_actor(after.guild, discord.AuditLogAction.member_update, after.id)
+        embed = discord.Embed(
+            title="🏷️ Zmiana nicku",
+            description=(
+                f"**Komu zmieniono:** {after.mention} (`{after.id}`)\n"
+                f"**Kto zmienił:** {actor.mention if actor else 'samodzielnie / nieznany'}\n"
+                f"**Nick przed:** `{before.nick or before.name}`\n"
+                f"**Nick po:** `{after.nick or after.name}`"
+            ),
+            color=discord.Color.teal(),
+            timestamp=now_pl(),
+        )
+        if actor:
+            embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
+        await send_general_log(after.guild, embed, avatar_user=after)
+
+    if before.timed_out_until != after.timed_out_until:
+        actor = await _find_audit_actor(after.guild, discord.AuditLogAction.member_update, after.id)
+        if after.timed_out_until:
+            until_str = after.timed_out_until.astimezone(datetime.timezone(datetime.timedelta(hours=1))).strftime("%d.%m.%Y %H:%M")
+            embed = discord.Embed(
+                title="⏳ Przerwa / Auto-mute (timeout)",
+                description=(
+                    f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
+                    f"**Nałożył:** {actor.mention if actor else 'Auto-mod / bot'}\n"
+                    f"**Koniec przerwy:** `{until_str}`"
+                ),
+                color=discord.Color.red(),
+                timestamp=now_pl(),
+            )
+        else:
+            embed = discord.Embed(
+                title="✅ Zdjęto przerwę / mute",
+                description=(
+                    f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
+                    f"**Zdjął:** {actor.mention if actor else 'nieznany / bot'}"
+                ),
+                color=discord.Color.green(),
+                timestamp=now_pl(),
+            )
+        if actor:
+            embed.set_author(name=f"Moderator: {actor.display_name}", icon_url=actor.display_avatar.url)
+        await send_general_log(after.guild, embed, avatar_user=after)
+
     before_ids = {r.id for r in before.roles}
     after_ids = {r.id for r in after.roles}
 
@@ -1344,24 +1464,56 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
 
-    content_lower = message.content.lower()
-    if any(w in content_lower for w in cfg.BANNED_WORDS):
-        await message.delete()
-        try:
-            if isinstance(message.author, discord.Member):
-                await message.author.timeout(datetime.timedelta(minutes=5), reason="Wulgaryzmy")
-        except discord.Forbidden:
-            pass
-        return
+    is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
+    is_media_guild = message.guild.id == cfg.MEDIA_GUILD_ID
 
-    if any(d in content_lower for d in cfg.BANNED_DOMAINS):
-        await message.delete()
-        try:
-            if isinstance(message.author, discord.Member):
-                await message.author.timeout(datetime.timedelta(hours=1), reason="Linki / domeny")
-        except discord.Forbidden:
-            pass
-        return
+    if is_main_guild and not is_media_guild:
+        content_lower = message.content.lower()
+        if any(w in content_lower for w in cfg.BANNED_WORDS):
+            await message.delete()
+            timeout_applied = False
+            try:
+                if isinstance(message.author, discord.Member):
+                    await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: wulgaryzmy")
+                    timeout_applied = True
+            except discord.Forbidden:
+                pass
+            embed = discord.Embed(
+                title="🔇 Auto-mute — wulgaryzmy",
+                description=(
+                    f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                    f"**Kanał:** {message.channel.mention}\n"
+                    f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                    f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                ),
+                color=discord.Color.red(),
+                timestamp=now_pl(),
+            )
+            await send_general_log(message.guild, embed, avatar_user=message.author)
+            return
+
+        if any(d in content_lower for d in cfg.BANNED_DOMAINS):
+            await message.delete()
+            timeout_applied = False
+            try:
+                if isinstance(message.author, discord.Member):
+                    await message.author.timeout(datetime.timedelta(hours=1), reason="Auto-mute: linki / domeny")
+                    timeout_applied = True
+            except discord.Forbidden:
+                pass
+            embed = discord.Embed(
+                title="🔗 Auto-mute — link / domena",
+                description=(
+                    f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                    f"**Kanał:** {message.channel.mention}\n"
+                    f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                    f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                ),
+                color=discord.Color.orange(),
+                timestamp=now_pl(),
+            )
+            await send_general_log(message.guild, embed, avatar_user=message.author)
+            return
 
     if message.channel.id == cfg.CH_SUGGESTIONS:
         await message.delete()
@@ -1400,42 +1552,36 @@ async def on_message(message: discord.Message):
 
 @bot.event
 async def on_message_delete(message: discord.Message):
-    if not message.guild or message.author.bot:
+    if not message.guild or message.author.bot or message.guild.id != cfg.MAIN_GUILD_ID:
         return
-    ch = message.guild.get_channel(cfg.CH_LOGS_GENERAL)
-    if isinstance(ch, discord.TextChannel):
-        embed = discord.Embed(
-            title="🗑️ Usunięto wiadomość",
-            description=(
-                f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
-                f"**Kanał:** {message.channel.mention}\n"
-                f"**Treść:**\n{message.content or '*brak*'}"
-            ),
-            color=discord.Color.orange(),
-            timestamp=now_pl(),
-        )
-        embed.set_thumbnail(url=message.author.display_avatar.url)
-        await ch.send(embed=embed)
+    embed = discord.Embed(
+        title="🗑️ Usunięto wiadomość",
+        description=(
+            f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
+            f"**Kanał:** {message.channel.mention}\n"
+            f"**Treść:**\n{message.content or '*brak*'}"
+        ),
+        color=discord.Color.orange(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(message.guild, embed, avatar_user=message.author)
 
 
 @bot.event
 async def on_message_edit(before: discord.Message, after: discord.Message):
-    if not after.guild or after.author.bot or before.content == after.content:
+    if not after.guild or after.author.bot or before.content == after.content or after.guild.id != cfg.MAIN_GUILD_ID:
         return
-    ch = after.guild.get_channel(cfg.CH_LOGS_GENERAL)
-    if isinstance(ch, discord.TextChannel):
-        embed = discord.Embed(
-            title="✏️ Edytowano wiadomość",
-            description=(
-                f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
-                f"**Kanał:** {after.channel.mention}\n"
-                f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
-            ),
-            color=discord.Color.yellow(),
-            timestamp=now_pl(),
-        )
-        embed.set_thumbnail(url=after.author.display_avatar.url)
-        await ch.send(embed=embed)
+    embed = discord.Embed(
+        title="✏️ Edytowano wiadomość",
+        description=(
+            f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
+            f"**Kanał:** {after.channel.mention}\n"
+            f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
+        ),
+        color=discord.Color.yellow(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(after.guild, embed, avatar_user=after.author)
 
 
 # ---------------- PĘTLA CO 1 MINUTĘ + 00:00 ----------------
