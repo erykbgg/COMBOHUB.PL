@@ -9,32 +9,38 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_11 as cfg
+    import config_12 as cfg
 except ImportError:
     try:
-        import config_10 as cfg
+        import config_11 as cfg
     except ImportError:
         try:
-            import config_9 as cfg
+            import config_10 as cfg
         except ImportError:
             try:
-                import config_8 as cfg
+                import config_9 as cfg
             except ImportError:
-                import config as cfg
+                try:
+                    import config_8 as cfg
+                except ImportError:
+                    import config as cfg
 
 try:
-    import db_11 as db
+    import db_12 as db
 except ImportError:
     try:
-        import db_10 as db
+        import db_11 as db
     except ImportError:
         try:
-            import db_9 as db
+            import db_10 as db
         except ImportError:
             try:
-                import db_8 as db
+                import db_9 as db
             except ImportError:
-                import db
+                try:
+                    import db_8 as db
+                except ImportError:
+                    import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -133,6 +139,12 @@ def highest_staff_role_name(member: discord.Member) -> str:
         if rid in ids:
             return name
     return "Brak rangi"
+
+
+def is_staff_exempt_from_automod(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return any(r.id == cfg.ROLE_STAFF_MAIN for r in member.roles)
 
 
 def render_calendar_squares(cal: list[str], day_of_month: int) -> str:
@@ -598,8 +610,8 @@ def build_media_embed(
         description=(
             f"**Etap:** `{stage_name}`\n\n"
             f"1️⃣ **Link do kanału:** {social_link}\n"
-            f"2️⃣ **Średnie wyświetlenia / aktywność:** {frequency}\n"
-            f"3️⃣ **Jakie masz statystyki?** `{mc_nick}`\n"
+            f"2️⃣ **Jakie masz statystyki?** {frequency}\n"
+            f"3️⃣ **Nick w Minecraft:** `{mc_nick}`\n"
             f"4️⃣ **Częstotliwość filmów/shortsów oraz live/streamów:**\n{extra_info}"
         ),
         color=discord.Color.purple(),
@@ -621,9 +633,9 @@ async def _resolve_media_message(interaction: discord.Interaction, message_id: i
 
 
 class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
-    mc_nick = discord.ui.TextInput(label="Jakie masz statystyki?", required=True, max_length=100)
+    mc_nick = discord.ui.TextInput(label="Nick w Minecraft", required=True, max_length=32)
     social_link = discord.ui.TextInput(label="Link do kanału (YT / TikTok / Twitch)", required=True, max_length=200)
-    frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", required=True, max_length=200)
+    frequency = discord.ui.TextInput(label="Jakie masz statystyki?", required=True, max_length=200)
     about = discord.ui.TextInput(
         label="Jak często filmy/shortsy oraz live/streamy?",
         style=discord.TextStyle.paragraph,
@@ -675,9 +687,9 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną
     def __init__(self, message_id: int | None, mc_nick: str, social_link: str, frequency: str, extra_info: str):
         super().__init__()
         self.message_id = message_id
-        self.mc_nick = discord.ui.TextInput(label="Jakie masz statystyki?", default=mc_nick, required=True, max_length=100)
+        self.mc_nick = discord.ui.TextInput(label="Nick w Minecraft", default=mc_nick, required=True, max_length=32)
         self.social_link = discord.ui.TextInput(label="Link do kanału", default=social_link, required=True, max_length=200)
-        self.frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", default=frequency, required=True, max_length=200)
+        self.frequency = discord.ui.TextInput(label="Jakie masz statystyki?", default=frequency, required=True, max_length=200)
         self.extra_info = discord.ui.TextInput(
             label="Jak często filmy/shortsy oraz live/streamy?",
             style=discord.TextStyle.paragraph,
@@ -1481,8 +1493,13 @@ async def on_message(message: discord.Message):
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
     is_media_guild = message.guild.id == cfg.MEDIA_GUILD_ID
 
-    if is_main_guild and not is_media_guild:
+    if is_main_guild and not is_media_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = message.content.lower()
+        has_image = any(
+            (att.content_type and att.content_type.startswith("image/"))
+            or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+            for att in message.attachments
+        )
         if any(w in content_lower for w in cfg.BANNED_WORDS):
             await message.delete()
             timeout_applied = False
@@ -1521,6 +1538,29 @@ async def on_message(message: discord.Message):
                     f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
                     f"**Kanał:** {message.channel.mention}\n"
                     f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                    f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                ),
+                color=discord.Color.orange(),
+                timestamp=now_pl(),
+            )
+            await send_general_log(message.guild, embed, avatar_user=message.author)
+            return
+
+        if has_image:
+            await message.delete()
+            timeout_applied = False
+            try:
+                if isinstance(message.author, discord.Member):
+                    await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: zdjęcia")
+                    timeout_applied = True
+            except discord.Forbidden:
+                pass
+            embed = discord.Embed(
+                title="🖼️ Auto-mute — zdjęcia",
+                description=(
+                    f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                    f"**Kanał:** {message.channel.mention}\n"
+                    f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
                     f"**Treść:**\n{message.content[:1000] or '*brak*'}"
                 ),
                 color=discord.Color.orange(),
@@ -1588,7 +1628,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     embed = discord.Embed(
         title="✏️ Edytowano wiadomość",
         description=(
-            f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
+            f"**Autor:** {after.author.mention} (`{after.id}`)\n"
             f"**Kanał:** {after.channel.mention}\n"
             f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
         ),
@@ -1766,7 +1806,7 @@ async def panel(interaction: discord.Interaction, typ: str):
         await interaction.response.send_message("Wysłano panel ticketów.", ephemeral=True)
     elif t == "media":
         embed = discord.Embed(
-            title="🎬 Rekrutacja — ComboHub.pl",
+            title="🎬 Złóż podanie na rangę medialną — ComboHub.pl",
             description=cfg.MEDIA_REQUIREMENTS_TEXT,
             color=discord.Color.purple(),
         )
