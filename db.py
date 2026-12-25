@@ -24,6 +24,14 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS top_board (
+                guild_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER,
+                limit_count INTEGER NOT NULL DEFAULT 3
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS tickets (
                 channel_id INTEGER PRIMARY KEY,
                 author_id INTEGER NOT NULL,
@@ -47,10 +55,13 @@ async def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
                 channel_id INTEGER NOT NULL,
+                message_id INTEGER,
                 stage_index INTEGER NOT NULL DEFAULT 0,
+                claimed_by INTEGER,
                 mc_nick TEXT NOT NULL,
                 social_link TEXT NOT NULL,
                 frequency TEXT NOT NULL,
+                extra_info TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'OPEN'
             )
         """)
