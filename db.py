@@ -85,5 +85,6 @@ async def init_db():
 
         await _ensure_column(db, "media_applications", "message_id", "INTEGER")
         await _ensure_column(db, "media_applications", "claimed_by", "INTEGER")
+        await _ensure_column(db, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(db, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
         await db.commit()
