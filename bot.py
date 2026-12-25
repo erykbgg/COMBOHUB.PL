@@ -9,26 +9,32 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_10 as cfg
+    import config_11 as cfg
 except ImportError:
     try:
-        import config_9 as cfg
+        import config_10 as cfg
     except ImportError:
         try:
-            import config_8 as cfg
+            import config_9 as cfg
         except ImportError:
-            import config as cfg
+            try:
+                import config_8 as cfg
+            except ImportError:
+                import config as cfg
 
 try:
-    import db_10 as db
+    import db_11 as db
 except ImportError:
     try:
-        import db_9 as db
+        import db_10 as db
     except ImportError:
         try:
-            import db_8 as db
+            import db_9 as db
         except ImportError:
-            import db
+            try:
+                import db_8 as db
+            except ImportError:
+                import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -243,7 +249,10 @@ async def send_general_log(guild: discord.Guild, embed: discord.Embed, *, avatar
     if not isinstance(ch, discord.TextChannel):
         return
     files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=avatar_user)
-    await ch.send(embed=embed, files=files)
+    try:
+        await ch.send(embed=embed, files=files)
+    except discord.HTTPException:
+        pass
 
 
 async def _find_audit_actor(guild: discord.Guild, action: discord.AuditLogAction, target_id: int) -> discord.abc.User | None:
@@ -585,12 +594,12 @@ def build_media_embed(
     extra_info: str,
 ) -> discord.Embed:
     embed = discord.Embed(
-        title=f"🎬 Podanie na rangę — {user.display_name}",
+        title=f"🎬 Podanie na rangę medialną — {user.display_name}",
         description=(
             f"**Etap:** `{stage_name}`\n\n"
             f"1️⃣ **Link do kanału:** {social_link}\n"
             f"2️⃣ **Średnie wyświetlenia / aktywność:** {frequency}\n"
-            f"3️⃣ **Nick MC:** `{mc_nick}`\n"
+            f"3️⃣ **Jakie masz statystyki?** `{mc_nick}`\n"
             f"4️⃣ **Częstotliwość filmów/shortsów oraz live/streamów:**\n{extra_info}"
         ),
         color=discord.Color.purple(),
@@ -611,8 +620,8 @@ async def _resolve_media_message(interaction: discord.Interaction, message_id: i
     return None
 
 
-class MediaAppModal(discord.ui.Modal, title="Podanie na rangę"):
-    mc_nick = discord.ui.TextInput(label="Nick w Minecraft", required=True, max_length=32)
+class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
+    mc_nick = discord.ui.TextInput(label="Jakie masz statystyki?", required=True, max_length=100)
     social_link = discord.ui.TextInput(label="Link do kanału (YT / TikTok / Twitch)", required=True, max_length=200)
     frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", required=True, max_length=200)
     about = discord.ui.TextInput(
@@ -659,14 +668,14 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę"):
             await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_OPEN', ?)", (interaction.user.name,))
             await conn.commit()
 
-        await interaction.followup.send(f"✅ Złożono podanie: {ch.mention}", ephemeral=True)
+        await interaction.followup.send(f"✅ Złożono podanie na rangę medialną: {ch.mention}", ephemeral=True)
 
 
-class MediaEditModal(discord.ui.Modal, title="Edytuj podanie"):
+class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną"):
     def __init__(self, message_id: int | None, mc_nick: str, social_link: str, frequency: str, extra_info: str):
         super().__init__()
         self.message_id = message_id
-        self.mc_nick = discord.ui.TextInput(label="Nick w Minecraft", default=mc_nick, required=True, max_length=32)
+        self.mc_nick = discord.ui.TextInput(label="Jakie masz statystyki?", default=mc_nick, required=True, max_length=100)
         self.social_link = discord.ui.TextInput(label="Link do kanału", default=social_link, required=True, max_length=200)
         self.frequency = discord.ui.TextInput(label="Średnie wyświetlenia / aktywność", default=frequency, required=True, max_length=200)
         self.extra_info = discord.ui.TextInput(
@@ -865,7 +874,11 @@ class MediaPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Złóż podanie", style=discord.ButtonStyle.primary, custom_id="media_apply_btn")
+    @discord.ui.button(
+        label="Złóż podanie na rangę medialną",
+        style=discord.ButtonStyle.primary,
+        custom_id="media_apply_btn",
+    )
     async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(MediaAppModal())
 
@@ -1189,9 +1202,10 @@ async def ensure_staff_stat_channel(member: discord.Member):
                 category=cat if isinstance(cat, discord.CategoryChannel) else None,
                 overwrites=overwrites,
             )
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (member.id,))
             await conn.execute(
-                "INSERT OR REPLACE INTO staff_stats (user_id, channel_id) VALUES (?, ?)",
-                (member.id, ch.id),
+                "UPDATE staff_stats SET channel_id = ? WHERE user_id = ?",
+                (ch.id, member.id),
             )
             await conn.commit()
     return ch
