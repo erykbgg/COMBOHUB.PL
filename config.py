@@ -1,0 +1,108 @@
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    return int(raw.strip()) if raw and raw.strip() else default
+
+
+CLIENT_ID = _env_int("CLIENT_ID", 1585999306421305347)
+MAIN_GUILD_ID = _env_int("MAIN_GUILD_ID", 1583117304697458823)
+MEDIA_GUILD_ID = _env_int("MEDIA_GUILD_ID", 1581458094205181964)
+
+# Lokalne pliki graficzne w katalogu głównym repozytorium
+ASSETS_DIR = os.path.dirname(os.path.abspath(__file__))
+LOGO_FILE = os.path.join(ASSETS_DIR, "logo.jpg")
+BANNER_FILE = os.path.join(ASSETS_DIR, "baner.jpg")
+
+# Role administracji (serwer główny)
+ROLE_CEO = 1583122261450432685
+ROLE_VCEO = 1583122808677081200
+ROLE_DEV = 1583940414979973343
+ROLE_HEADADMIN = 1583123252023267518
+ROLE_ADMIN = 1583123869722742794
+ROLE_JUNIOR_ADMIN = 1583124264511340714
+ROLE_MEDIA_MANAGER = 1584242094040678400
+ROLE_MOD = 1583125547188359268
+ROLE_JUNIOR_MOD = 1583125830278844476
+ROLE_HELPER = 1583125949220651168
+ROLE_TEST_HELPER = 1583126112198721586
+ROLE_TICKET_STAR = 1583220498597154986
+ROLE_STAFF_MAIN = 1583136977937764422
+
+# Opcjonalnie uzupełnij ID rangi Gracz po weryfikacji
+ROLE_PLAYER = _env_int("ROLE_PLAYER", 0)
+
+STAFF_STAT_VIEWERS = {ROLE_CEO, ROLE_VCEO, ROLE_HEADADMIN}
+STAFF_TICKET_CLAIMERS = {
+    ROLE_CEO, ROLE_VCEO, ROLE_DEV, ROLE_HEADADMIN, ROLE_ADMIN,
+    ROLE_JUNIOR_ADMIN, ROLE_MEDIA_MANAGER, ROLE_MOD, ROLE_JUNIOR_MOD,
+    ROLE_HELPER, ROLE_TEST_HELPER, ROLE_TICKET_STAR, ROLE_STAFF_MAIN,
+}
+
+# Kanały (serwer główny)
+CH_VERIFY = 1583120012497912000
+CH_WELCOME = 1583119952901050448
+CH_RESULTS = 1583120853787345018
+CH_CHANGES = 1583120590561218702
+CH_SUGGESTIONS = 1583132558559019048
+CH_TICKET_PANEL = 1583133767160299693
+CH_TOP_ADMIN = 1583253531371249774
+CH_LOGS_GENERAL = 1585246921344290918
+CH_LOGS_TICKET = 1585247152291192853
+
+# Kategorie (serwer główny)
+CAT_ADMIN_STATS = 1583252768339271818
+TICKET_CATEGORIES = {
+    "unban": ("Niesłuszny ban", 1583228919316746271),
+    "report": ("Zgłoś gracza", 1583229693434273952),
+    "backup": ("Backup", 1583229749432684574),
+    "recruitment": ("Rekrutacja", 1585011415138435332),
+    "password": ("Problem z hasłem/logowaniem", 1583229826309820547),
+    "payment": ("Problem z płatnością", 1583229903774552246),
+    "bug": ("Pytanie/Błąd", 1583229933235216464),
+    "other": ("Inne", 1583229994254082079),
+}
+
+# Serwer Media
+ROLE_MEDIA_MINI = 1583490950934569000
+ROLE_MEDIA_MAIN = 1583490913156473053
+ROLE_MEDIA_CREATOR = 1583490785670594712
+ROLE_MEDIA_STAFF = 1581458826060894261
+
+CH_MEDIA_PANEL = 1581461805530742934
+CH_MEDIA_CHANGELOG = 1583519167770787960
+
+MEDIA_STAGES = [
+    ("Rekrutacja", 1581475322358923364, None),
+    ("Mini Media", 1581645798255493240, ROLE_MEDIA_MINI),
+    ("Media", 1581645819386400798, ROLE_MEDIA_MAIN),
+    ("Twórca", 1581645868900028538, ROLE_MEDIA_CREATOR),
+]
+
+BANNED_WORDS = [
+    "kurwa", "chuj", "pierdol", "jebac", "jebać", "spierdalaj", "cipa", "pizda",
+]
+BANNED_DOMAINS = [".pl", ".com", ".net", ".gg", ".xyz", ".info", ".org", "http://", "https://"]
+
+MEDIA_REQUIREMENTS_TEXT = (
+    "**@Twórca** — min. 2000 wyświetleń (TikTok/Shorts) lub min. 20 stałych widzów na streamach.\n"
+    "**@Media** — min. 1000 wyświetleń (TikTok/Shorts) lub min. 15 stałych widzów na streamach.\n"
+    "**@Mini Media** — min. 500 wyświetleń (TikTok/Shorts) lub min. 10 stałych widzów na streamach.\n"
+    "❗️ **UWAGA:** Przy dużym zaangażowaniu możliwe awanse nawet bez pełnego minimum."
+)
+
+
+@dataclass
+class StaffPointRules:
+    msg_norm_pct: int = 2
+    msg_points: int = 4
+    close_norm_pct: int = 6
+    close_points: int = 6
+
+
+RULES = StaffPointRules()
