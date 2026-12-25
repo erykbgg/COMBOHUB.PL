@@ -11,17 +11,18 @@ async def _ensure_column(db: aiosqlite.Connection, table: str, column: str, ddl:
 
 
 async def init_db():
-    async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
-        await db.execute("PRAGMA journal_mode=WAL;")
-        await db.execute("PRAGMA busy_timeout=30000;")
+    async with aiosqlite.connect(DB_PATH, timeout=60.0) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=60000;")
 
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS guild_counters (
                 guild_id INTEGER PRIMARY KEY,
                 join_count INTEGER NOT NULL DEFAULT 0
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS staff_stats (
                 user_id INTEGER PRIMARY KEY,
                 channel_id INTEGER,
@@ -35,7 +36,7 @@ async def init_db():
                 last_reset_date TEXT NOT NULL DEFAULT ''
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS top_board (
                 guild_id INTEGER PRIMARY KEY,
                 channel_id INTEGER NOT NULL,
@@ -43,7 +44,7 @@ async def init_db():
                 limit_count INTEGER NOT NULL DEFAULT 3
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS tickets (
                 channel_id INTEGER PRIMARY KEY,
                 author_id INTEGER NOT NULL,
@@ -52,7 +53,7 @@ async def init_db():
                 closed INTEGER NOT NULL DEFAULT 0
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS ticket_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 channel_id INTEGER NOT NULL,
@@ -62,7 +63,7 @@ async def init_db():
                 created_at TEXT NOT NULL
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS media_applications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -77,7 +78,7 @@ async def init_db():
                 status TEXT NOT NULL DEFAULT 'OPEN'
             )
         """)
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS media_changelog (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
@@ -85,10 +86,10 @@ async def init_db():
             )
         """)
 
-        await _ensure_column(db, "staff_stats", "calendar_ym", "TEXT NOT NULL DEFAULT ''")
-        await _ensure_column(db, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
-        await _ensure_column(db, "media_applications", "message_id", "INTEGER")
-        await _ensure_column(db, "media_applications", "claimed_by", "INTEGER")
-        await _ensure_column(db, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
-        await _ensure_column(db, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
-        await db.commit()
+        await _ensure_column(conn, "staff_stats", "calendar_ym", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "media_applications", "message_id", "INTEGER")
+        await _ensure_column(conn, "media_applications", "claimed_by", "INTEGER")
+        await _ensure_column(conn, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
+        await conn.commit()
