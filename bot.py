@@ -1,4 +1,5 @@
 import asyncio
+import calendar as pycal
 import datetime
 import json
 import os
@@ -42,6 +43,14 @@ def connect_db():
 
 def now_pl() -> datetime.datetime:
     return datetime.datetime.now(PL_TZ)
+
+
+def days_in_month(year: int, month: int) -> int:
+    return pycal.monthrange(year, month)[1]
+
+
+def ym_key(dt: datetime.datetime | datetime.date) -> str:
+    return f"{dt.year:04d}-{dt.month:02d}"
 
 
 def _format_duration(td: datetime.timedelta) -> str:
@@ -148,31 +157,35 @@ def is_staff_exempt_from_automod(member: discord.abc.User) -> bool:
     return any(r.id == cfg.ROLE_STAFF_MAIN for r in member.roles)
 
 
-def _normalize_calendar(cal_json: str | None) -> list[str]:
+def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
     try:
         raw = json.loads(cal_json or "[]")
     except Exception:
         raw = []
-    cal = [c if c in {"G", "R", "O", "W"} else "W" for c in raw[:31]]
-    while len(cal) < 31:
+    cal = [c if c in {"G", "R", "O", "W"} else "W" for c in raw[:total_days]]
+    while len(cal) < total_days:
         cal.append("W")
     return cal
 
 
-def render_calendar_squares(cal: list[str], day_of_month: int) -> str:
+def _day_state_from_pct(d_pct: int) -> str:
+    if d_pct >= 100:
+        return "G"
+    if d_pct > 0:
+        return "O"
+    return "R"
+
+
+def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> str:
     mapping = {"G": "🟩", "R": "🟥", "O": "🟧", "W": "⬜"}
     squares = []
-    for i in range(31):
+    for i in range(total_days):
         day_num = i + 1
-        if day_num < day_of_month:
-            state = cal[i] if cal[i] in {"G", "R", "O"} else "R"
-        elif day_num == day_of_month:
-            state = cal[i] if cal[i] in {"G", "R", "O"} else "O"
-        else:
-            state = "W"
-        squares.append(mapping.get(state, "⬜"))
-    rows = ["".join(squares[i:i + 8]) for i in range(0, 31, 8)]
-    return "\n".join(rows)
+        state = cal[i] if i < len(cal) and cal[i] in mapping else ("W" if day_num > day_of_month else "R")
+        squares.append(mapping[state])
+    rows = ["".join(squares[i:i + 8]) for i in range(0, total_days, 8)]
+    grid = "\n".join(rows)
+    return f"📦 **Dzień: `{day_of_month}/{total_days}`**\n{grid}"
 
 
 def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
@@ -703,7 +716,9 @@ class TicketControlsView(discord.ui.View):
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
-        today_str = now_pl().strftime("%Y-%m-%d")
+        now = now_pl()
+        today_str = now.strftime("%Y-%m-%d")
+        cur_ym = ym_key(now)
         async with connect_db() as conn:
             cur = await conn.execute("SELECT closed, author_id, category_key, claimed_by FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
             row = await cur.fetchone()
@@ -721,15 +736,19 @@ class TicketControlsView(discord.ui.View):
                 (interaction.channel.id,),
             )
             counts = await cur_cnt.fetchall()
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (interaction.user.id, today_str))
+            await conn.execute(
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                (interaction.user.id, cur_ym, today_str),
+            )
             await conn.execute(
                 """UPDATE staff_stats
                    SET daily_closed = daily_closed + 1,
                        daily_norm_pct = daily_norm_pct + ?,
                        weekly_points = weekly_points + ?,
+                       calendar_ym = COALESCE(NULLIF(calendar_ym, ''), ?),
                        last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
                    WHERE user_id = ?""",
-                (cfg.RULES.close_norm_pct, cfg.RULES.close_points, today_str, interaction.user.id),
+                (cfg.RULES.close_norm_pct, cfg.RULES.close_points, cur_ym, today_str, interaction.user.id),
             )
             await conn.commit()
 
@@ -1163,20 +1182,24 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
 
 # ---------------- GUI EDYCJI STATYSTYK ----------------
 async def _fetch_staff_stat_row(user_id: int):
-    today_str = now_pl().strftime("%Y-%m-%d")
+    now = now_pl()
+    today_str = now.strftime("%Y-%m-%d")
+    cur_ym = ym_key(now)
+    total_days = days_in_month(now.year, now.month)
     async with connect_db() as conn:
         await conn.execute(
-            "INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)",
-            (user_id, today_str),
+            "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+            (user_id, cur_ym, today_str),
         )
         cur = await conn.execute(
-            """SELECT channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, last_reset_date
+            """SELECT channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
                FROM staff_stats WHERE user_id = ?""",
             (user_id,),
         )
         row = await cur.fetchone()
         await conn.commit()
-    ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, last_reset = row
+    ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset = row
+    cal = ["W"] * total_days if cal_ym != cur_ym else _normalize_calendar(cal_json, total_days)
     return {
         "channel_id": ch_id,
         "message_id": msg_id,
@@ -1184,7 +1207,8 @@ async def _fetch_staff_stat_row(user_id: int):
         "daily_closed": d_closed,
         "daily_norm_pct": d_pct,
         "weekly_points": w_pts,
-        "calendar": _normalize_calendar(cal_json),
+        "calendar": cal,
+        "total_days": total_days,
         "last_reset_date": last_reset or today_str,
     }
 
@@ -1200,7 +1224,8 @@ async def _get_staff_rank(user_id: int) -> tuple[int, int]:
 
 def build_staty_gui_embed(guild: discord.Guild, target: discord.Member, data: dict, rank: int, total: int) -> discord.Embed:
     now = now_pl()
-    day_idx = max(0, min(30, now.day - 1))
+    total_days = data.get("total_days", days_in_month(now.year, now.month))
+    day_idx = max(0, min(total_days - 1, now.day - 1))
     today_state = data["calendar"][day_idx]
     embed = discord.Embed(
         title=f"🎛️ Panel edycji statystyk — {target.display_name}",
@@ -1212,8 +1237,8 @@ def build_staty_gui_embed(guild: discord.Guild, target: discord.Member, data: di
             f"• Zamknięte tickety dzisiaj: **`{data['daily_closed']}`**\n"
             f"• Norma dzisiaj: **`{data['daily_norm_pct']}%`**\n"
             f"• Punkty tygodniowe: **`{data['weekly_points']}`**\n"
-            f"• Dzisiejszy dzień (`{now.day}`): **`{today_state}`**\n\n"
-            f"{render_calendar_squares(data['calendar'], now.day)}"
+            f"• Dzisiejszy dzień (`{now.day}/{total_days}`): **`{today_state}`**\n\n"
+            f"{render_calendar_box(data['calendar'], now.day, total_days)}"
         ),
         color=discord.Color.blurple(),
         timestamp=now,
@@ -1240,29 +1265,35 @@ class StatyFieldValueModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         raw = self.value_input.value.strip()
         target_id = self.panel_view.target.id
-        today_str = now_pl().strftime("%Y-%m-%d")
+        now = now_pl()
+        today_str = now.strftime("%Y-%m-%d")
+        cur_ym = ym_key(now)
+        total_days = days_in_month(now.year, now.month)
 
         if self.field == "calendar":
             async with connect_db() as conn:
-                cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (target_id,))
+                cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (target_id,))
                 row = await cur.fetchone()
-                cal = _normalize_calendar(row[0] if row else "[]")
+                cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
                 up = raw.upper()
                 if ":" in up:
                     d_s, st_s = [x.strip() for x in up.split(":", 1)]
                     if not d_s.isdigit() or st_s not in {"G", "R", "O", "W"}:
-                        await interaction.response.send_message("❌ Format: `dzien:stan` (np. `25:G`).", ephemeral=True)
+                        await interaction.response.send_message("❌ Format: `dzien:stan` (np. `26:G`).", ephemeral=True)
                         return
-                    cal[max(0, min(30, int(d_s) - 1))] = st_s
-                elif len(up) == 31 and set(up) <= {"G", "R", "O", "W"}:
+                    cal[max(0, min(total_days - 1, int(d_s) - 1))] = st_s
+                elif len(up) == total_days and set(up) <= {"G", "R", "O", "W"}:
                     cal = list(up)
                 else:
-                    await interaction.response.send_message("❌ Podaj `dzien:stan` lub 31 znaków G/R/O/W.", ephemeral=True)
+                    await interaction.response.send_message(f"❌ Podaj `dzien:stan` lub {total_days} znaków G/R/O/W.", ephemeral=True)
                     return
-                await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), target_id))
+                await conn.execute(
+                    "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
+                    (json.dumps(cal), cur_ym, target_id),
+                )
                 await conn.commit()
             if interaction.guild:
-                await _sync_guild_stats_and_top(interaction.guild)
+                await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
             await self.panel_view.refresh_panel(interaction)
             return
 
@@ -1273,7 +1304,10 @@ class StatyFieldValueModal(discord.ui.Modal):
             return
 
         async with connect_db() as conn:
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (target_id, today_str))
+            await conn.execute(
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                (target_id, cur_ym, today_str),
+            )
             if self.field == "rank":
                 await rebalance_staff_ranks(conn, target_id, max(1, num))
             else:
@@ -1310,7 +1344,7 @@ class StatyFieldValueModal(discord.ui.Modal):
             await conn.commit()
 
         if interaction.guild:
-            await _sync_guild_stats_and_top(interaction.guild)
+            await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.panel_view.refresh_panel(interaction)
 
 
@@ -1327,7 +1361,7 @@ class StatyActionSelect(discord.ui.Select):
             discord.SelectOption(label="Ustaw punkty tygodniowe", value="set:weekly_points", emoji="🏆"),
             discord.SelectOption(label="Dodaj punkty", value="add:weekly_points", emoji="⭐"),
             discord.SelectOption(label="Zmień miejsce w topce", value="set:rank", emoji="🥇"),
-            discord.SelectOption(label="Edytuj kalendarz (dzień:stan/31)", value="set:calendar", emoji="📅"),
+            discord.SelectOption(label="Edytuj kalendarz (dzień:stan/miesiąc)", value="set:calendar", emoji="📅"),
         ]
         super().__init__(placeholder="Wybierz parametr do zmiany...", options=options, row=0)
 
@@ -1335,7 +1369,9 @@ class StatyActionSelect(discord.ui.Select):
         mode, field = self.values[0].split(":", 1)
         data = await _fetch_staff_stat_row(self.panel_view.target.id)
         rank, _ = await _get_staff_rank(self.panel_view.target.id)
-        day_idx = max(0, min(30, now_pl().day - 1))
+        now = now_pl()
+        total_days = data.get("total_days", days_in_month(now.year, now.month))
+        day_idx = max(0, min(total_days - 1, now.day - 1))
 
         labels = {
             "daily_msgs": ("Wiadomości dzisiaj", str(data["daily_msgs"])),
@@ -1343,7 +1379,7 @@ class StatyActionSelect(discord.ui.Select):
             "daily_norm_pct": ("Norma % dzisiaj", str(data["daily_norm_pct"])),
             "weekly_points": ("Punkty tygodniowe", str(data["weekly_points"])),
             "rank": ("Miejsce w topce (1, 2, 3...)", str(rank)),
-            "calendar": ("Kalendarz (25:G lub 31 znaków)", f"{now_pl().day}:{data['calendar'][day_idx]}"),
+            "calendar": (f"Kalendarz (26:G lub {total_days} znaków)", f"{now.day}:{data['calendar'][day_idx]}"),
         }
         lbl, default_val = labels[field]
         if mode == "add":
@@ -1367,16 +1403,22 @@ class StatyEditorView(discord.ui.View):
             await interaction.response.edit_message(embed=embed, view=self)
 
     async def _set_day_cal(self, interaction: discord.Interaction, day_offset: int, state: str):
-        day_idx = max(0, min(30, (now_pl().day - 1) + day_offset))
+        now = now_pl()
+        total_days = days_in_month(now.year, now.month)
+        cur_ym = ym_key(now)
+        day_idx = max(0, min(total_days - 1, (now.day - 1) + day_offset))
         async with connect_db() as conn:
-            cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (self.target.id,))
+            cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (self.target.id,))
             row = await cur.fetchone()
-            cal = _normalize_calendar(row[0] if row else "[]")
+            cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
             cal[day_idx] = state
-            await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), self.target.id))
+            await conn.execute(
+                "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
+                (json.dumps(cal), cur_ym, self.target.id),
+            )
             await conn.commit()
         if interaction.guild:
-            await _sync_guild_stats_and_top(interaction.guild)
+            await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
     @discord.ui.button(label="Dziś 🟩", style=discord.ButtonStyle.success, row=1)
@@ -1408,7 +1450,7 @@ class StatyEditorView(discord.ui.View):
             )
             await conn.commit()
         if interaction.guild:
-            await _sync_guild_stats_and_top(interaction.guild)
+            await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
     @discord.ui.button(label="Wyzeruj pkt tyg.", style=discord.ButtonStyle.secondary, row=3)
@@ -1417,7 +1459,7 @@ class StatyEditorView(discord.ui.View):
             await conn.execute("UPDATE staff_stats SET weekly_points = 0 WHERE user_id = ?", (self.target.id,))
             await conn.commit()
         if interaction.guild:
-            await _sync_guild_stats_and_top(interaction.guild)
+            await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
     @discord.ui.button(label="Sync topki i staty", style=discord.ButtonStyle.primary, row=3)
@@ -1441,6 +1483,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
         if role:
             overwrites[role] = discord.PermissionOverwrite(view_channel=True, read_message_history=True)
 
+    now = now_pl()
     async with connect_db() as conn:
         cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
         row = await cur.fetchone()
@@ -1452,8 +1495,8 @@ async def ensure_staff_stat_channel(member: discord.Member):
                 overwrites=overwrites,
             )
             await conn.execute(
-                "INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)",
-                (member.id, now_pl().strftime("%Y-%m-%d")),
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                (member.id, ym_key(now), now.strftime("%Y-%m-%d")),
             )
             await conn.execute(
                 "UPDATE staff_stats SET channel_id = ? WHERE user_id = ?",
@@ -2226,25 +2269,31 @@ async def on_message(message: discord.Message):
             await msg.add_reaction("👎")
         return
 
-    today_str = now_pl().strftime("%Y-%m-%d")
+    now = now_pl()
+    today_str = now.strftime("%Y-%m-%d")
+    cur_ym = ym_key(now)
     async with connect_db() as conn:
         cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (message.channel.id,))
         t_row = await cur.fetchone()
         if t_row and not t_row[0]:
             await conn.execute(
                 "INSERT INTO ticket_messages (channel_id, user_id, username, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                (message.channel.id, message.author.id, str(message.author), message.content, now_pl().strftime("%H:%M")),
+                (message.channel.id, message.author.id, str(message.author), message.content, now.strftime("%H:%M")),
             )
             if isinstance(message.author, discord.Member) and any(r.id in cfg.STAFF_TICKET_CLAIMERS for r in message.author.roles):
-                await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (message.author.id, today_str))
+                await conn.execute(
+                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                    (message.author.id, cur_ym, today_str),
+                )
                 await conn.execute(
                     """UPDATE staff_stats
                        SET daily_msgs = daily_msgs + 1,
                            daily_norm_pct = daily_norm_pct + ?,
                            weekly_points = weekly_points + ?,
+                           calendar_ym = COALESCE(NULLIF(calendar_ym, ''), ?),
                            last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
                        WHERE user_id = ?""",
-                    (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, today_str, message.author.id),
+                    (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, cur_ym, today_str, message.author.id),
                 )
             await conn.commit()
 
@@ -2295,52 +2344,56 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 
 # ---------------- PĘTLA CO 1 MINUTĘ + 00:00 + AUTO-SYNC ----------------
-def _close_day_in_calendar(cal: list[str], day_idx: int, d_pct: int) -> None:
-    day_idx = max(0, min(30, day_idx))
-    cal[day_idx] = "G" if d_pct >= 100 else "R"
-
-
 async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: bool = True):
     now = now_pl()
     today_str = now.strftime("%Y-%m-%d")
-    day_idx = max(0, min(30, now.day - 1))
+    cur_ym = ym_key(now)
+    total_days = days_in_month(now.year, now.month)
+    day_idx = max(0, min(total_days - 1, now.day - 1))
 
     async with connect_db() as conn:
         cur = await conn.execute(
-            """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, last_reset_date
+            """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
                FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
         )
         rows = list(await cur.fetchall())
 
         if run_day_rollover:
-            for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, last_reset) in enumerate(rows):
-                cal = _normalize_calendar(cal_json)
-                if last_reset and last_reset != today_str:
+            for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset) in enumerate(rows):
+                month_changed = bool(cal_ym and cal_ym != cur_ym)
+                cal = ["W"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
+
+                if last_reset and last_reset != today_str and not month_changed:
                     try:
                         prev_date = datetime.date.fromisoformat(last_reset)
-                        prev_idx = prev_date.day - 1
+                        if ym_key(prev_date) == cur_ym:
+                            prev_idx = max(0, min(total_days - 1, prev_date.day - 1))
+                            cal[prev_idx] = "G" if d_pct >= 100 else "R"
                     except ValueError:
-                        prev_idx = (day_idx - 1) % 31
-                    _close_day_in_calendar(cal, prev_idx, d_pct)
+                        pass
+
+                if (last_reset and last_reset != today_str) or month_changed:
                     cal_s = json.dumps(cal)
                     await conn.execute(
                         """UPDATE staff_stats
-                           SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0, calendar_json = ?, last_reset_date = ?
+                           SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0,
+                               calendar_json = ?, calendar_ym = ?, last_reset_date = ?
                            WHERE user_id = ?""",
-                        (cal_s, today_str, user_id),
+                        (cal_s, cur_ym, today_str, user_id),
                     )
-                    rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, today_str)
-                elif not last_reset:
+                    rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, cur_ym, today_str)
+                elif not cal_ym or not last_reset:
+                    cal_s = json.dumps(cal)
                     await conn.execute(
-                        "UPDATE staff_stats SET last_reset_date = ? WHERE user_id = ?",
-                        (today_str, user_id),
+                        "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ?, last_reset_date = ? WHERE user_id = ?",
+                        (cal_s, cur_ym, today_str, user_id),
                     )
-                    rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, today_str)
+                    rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str)
 
             if now.hour == 0 and now.minute == 0 and now.weekday() == 6:
                 await conn.execute("UPDATE staff_stats SET weekly_points = 0")
                 rows = [
-                    (r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8])
+                    (r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8], r[9])
                     for r in rows
                 ]
 
@@ -2349,7 +2402,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
         first_uid = ranked[0][0] if ranked else None
         last_uid = ranked[-1][0] if len(ranked) > 1 else None
 
-        for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, _ in ranked:
+        for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, _ in ranked:
             member = guild.get_member(user_id)
             if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
                 continue
@@ -2357,13 +2410,8 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
             if not isinstance(ch, discord.TextChannel):
                 ch = await ensure_staff_stat_channel(member)
 
-            cal = _normalize_calendar(cal_json)
-            if d_pct >= 100:
-                cal[day_idx] = "G"
-            elif cal[day_idx] not in ("G", "R"):
-                cal[day_idx] = "O"
-            elif cal[day_idx] == "G" and d_pct < 100:
-                cal[day_idx] = "O"
+            cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
+            cal[day_idx] = _day_state_from_pct(d_pct)
 
             rank_note = ""
             if user_id == first_uid:
@@ -2382,7 +2430,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                     f"🏆 Posiadasz: **{w_pts}** punktów\n"
                     f"📊 Twoje miejsce w topce: **#{rank_map.get(user_id, '-')}**{rank_note}\n\n"
                     f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
-                    f"{render_calendar_squares(cal, now.day)}"
+                    f"{render_calendar_box(cal, now.day, total_days)}"
                 ),
                 color=discord.Color.orange(),
                 timestamp=now,
@@ -2397,14 +2445,14 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                 else:
                     msg = await ch.send(embed=embed)
                     await conn.execute(
-                        "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
-                        (msg.id, json.dumps(cal), user_id),
+                        "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
+                        (msg.id, json.dumps(cal), cur_ym, user_id),
                     )
             except discord.NotFound:
                 msg = await ch.send(embed=embed)
                 await conn.execute(
-                    "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
-                    (msg.id, json.dumps(cal), user_id),
+                    "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
+                    (msg.id, json.dumps(cal), cur_ym, user_id),
                 )
 
         t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
@@ -2588,10 +2636,13 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
         await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
 
-    today_str = now_pl().strftime("%Y-%m-%d")
+    now = now_pl()
     if miejsce is not None:
         async with connect_db() as conn:
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (admin.id, today_str))
+            await conn.execute(
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                (admin.id, ym_key(now), now.strftime("%Y-%m-%d")),
+            )
             await rebalance_staff_ranks(conn, admin.id, max(1, miejsce))
             await conn.commit()
         await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
