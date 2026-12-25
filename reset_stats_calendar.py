@@ -32,16 +32,9 @@ async def main():
                 if old[i] in ("G", "R", "O", "W"):
                     cal[i] = old[i]
 
-            # Jeśli wczoraj był ten sam miesiąc i nie było jeszcze zapisu dnia wczorajszego, oceń po d_pct
             if day_idx > 0 and cal[day_idx - 1] == "W":
-                if d_pct >= 100:
-                    cal[day_idx - 1] = "G"
-                elif d_pct > 0:
-                    cal[day_idx - 1] = "O"
-                else:
-                    cal[day_idx - 1] = "R"
+                cal[day_idx - 1] = "G" if d_pct >= 100 else ("O" if d_pct > 0 else "R")
 
-            # Dzisiejszy dzień startuje od R (0%), jeśli nic jeszcze nie nabił
             cal[day_idx] = "G" if d_pct >= 100 else ("O" if d_pct > 0 else "R")
 
             await db.execute(
