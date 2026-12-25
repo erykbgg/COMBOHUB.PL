@@ -8,18 +8,18 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_7 as cfg
+    import config_8 as cfg
 except ImportError:
     try:
-        import config_6 as cfg
+        import config_7 as cfg
     except ImportError:
         import config as cfg
 
 try:
-    import db_7 as db
+    import db_8 as db
 except ImportError:
     try:
-        import db_6 as db
+        import db_7 as db
     except ImportError:
         import db
 
@@ -208,10 +208,9 @@ async def rebalance_staff_ranks(conn, target_user_id: int, desired_rank: int):
 
     pts_map = {r[0]: r[1] for r in rows}
     target_pts = pts_map.get(target_user_id, 0)
-    # Upewniamy się, że kolejność po ORDER BY weekly_points DESC zgadza się z zadanym miejscem
     new_pts: dict[int, int] = {}
     prev = None
-    for idx, uid in enumerate(uids):
+    for uid in uids:
         base = target_pts if uid == target_user_id else pts_map.get(uid, 0)
         if prev is not None and base >= prev:
             base = max(0, prev - 1)
@@ -809,7 +808,7 @@ class MediaPanelView(discord.ui.View):
         await interaction.response.send_modal(MediaAppModal())
 
 
-# ---------------- MODALE DO /OGLOSZENIA, /ZMIANY I /STATY_EDYTUJ ----------------
+# ---------------- MODALE DO /OGLOSZENIA I /ZMIANY ----------------
 class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"):
     tytul = discord.ui.TextInput(label="Tytuł ogłoszenia", required=True, max_length=120)
     tresc = discord.ui.TextInput(label="Treść główna", style=discord.TextStyle.paragraph, required=True, max_length=1500)
@@ -879,99 +878,229 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
         await interaction.response.send_message("✅ Wysłano zmiany.", ephemeral=True)
 
 
-class StatyEditModal(discord.ui.Modal):
-    def __init__(self, target: discord.Member, d_msgs: int, d_closed: int, d_pct: int, w_pts: int, cal_text: str, desired_rank: int | None = None):
-        super().__init__(title=f"Edycja statystyk — {target.display_name[:28]}")
-        self.target = target
-        self.desired_rank = desired_rank
-        self.tryb_msgs = discord.ui.TextInput(
-            label="tryb|wiadomosci|zamkniete (np. ustaw|35|2)",
-            default=f"ustaw|{d_msgs}|{d_closed}",
+# ---------------- GUI EDYCJI STATYSTYK ----------------
+async def _fetch_staff_stat_row(user_id: int):
+    async with connect_db() as conn:
+        await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (user_id,))
+        cur = await conn.execute(
+            "SELECT channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
+            (user_id,),
+        )
+        row = await cur.fetchone()
+        await conn.commit()
+    ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json = row
+    cal = json.loads(cal_json or "[]")
+    while len(cal) < 31:
+        cal.append("W")
+    return {
+        "channel_id": ch_id,
+        "message_id": msg_id,
+        "daily_msgs": d_msgs,
+        "daily_closed": d_closed,
+        "daily_norm_pct": d_pct,
+        "weekly_points": w_pts,
+        "calendar": cal[:31],
+    }
+
+
+async def _get_staff_rank(user_id: int) -> tuple[int, int]:
+    async with connect_db() as conn:
+        cur = await conn.execute("SELECT user_id FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
+        rows = [r[0] for r in await cur.fetchall()]
+    if user_id not in rows:
+        return (len(rows) + 1, max(1, len(rows) + 1))
+    return (rows.index(user_id) + 1, len(rows))
+
+
+def build_staty_gui_embed(guild: discord.Guild, target: discord.Member, data: dict, rank: int, total: int) -> discord.Embed:
+    now = now_pl()
+    day_idx = max(0, min(30, now.day - 1))
+    today_state = data["calendar"][day_idx]
+    embed = discord.Embed(
+        title=f"🎛️ Panel edycji statystyk — {target.display_name}",
+        description=(
+            f"**Administrator:** {target.mention} (`{target.id}`)\n"
+            f"**Ranga:** `{highest_staff_role_name(target)}`\n"
+            f"**Pozycja w topce:** `#{rank}` / `{total}`\n\n"
+            f"• Wiadomości dzisiaj: **`{data['daily_msgs']}`**\n"
+            f"• Zamknięte tickety dzisiaj: **`{data['daily_closed']}`**\n"
+            f"• Norma dzisiaj: **`{data['daily_norm_pct']}%`**\n"
+            f"• Punkty tygodniowe: **`{data['weekly_points']}`**\n"
+            f"• Dzisiejszy dzień (`{now.day}`): **`{today_state}`**\n\n"
+            f"{render_calendar_squares(data['calendar'], now.day)}"
+        ),
+        color=discord.Color.blurple(),
+        timestamp=now,
+    )
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.set_footer(text="Wybierz parametr z listy lub użyj przycisków")
+    return embed
+
+
+class StatyFieldValueModal(discord.ui.Modal):
+    def __init__(self, panel_view: "StatyEditorView", field: str, mode: str, label: str, current_val: str):
+        super().__init__(title=f"{mode.upper()} — {label}"[:45])
+        self.panel_view = panel_view
+        self.field = field
+        self.mode = mode
+        self.value_input = discord.ui.TextInput(
+            label=label[:45],
+            default=current_val[:100],
             required=True,
-            max_length=40,
+            max_length=100,
         )
-        self.norma_pkt = discord.ui.TextInput(
-            label="norma_pct|punkty (np. 82|152)",
-            default=f"{d_pct}|{w_pts}",
-            required=True,
-            max_length=40,
-        )
-        self.kalendarz = discord.ui.TextInput(
-            label="Kalendarz: dzien:stan (np. 25:G) lub 31 znaków",
-            default=cal_text,
-            required=False,
-            max_length=35,
-        )
-        for item in (self.tryb_msgs, self.norma_pkt, self.kalendarz):
-            self.add_item(item)
+        self.add_item(self.value_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        parts_a = [p.strip() for p in self.tryb_msgs.value.split("|")]
-        mode = (parts_a[0] if len(parts_a) > 0 else "ustaw").lower()
-        is_add = mode in ("dodaj", "add", "+")
-
-        def _int_or_none(val: str) -> int | None:
-            val = val.strip()
-            if val == "" or val.lower() == "brak":
-                return None
-            return int(val)
+        raw = self.value_input.value.strip()
+        if self.field == "calendar":
+            async with connect_db() as conn:
+                cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (self.panel_view.target.id,))
+                row = await cur.fetchone()
+                cal = json.loads((row[0] if row else "[]") or "[]")
+                while len(cal) < 31:
+                    cal.append("W")
+                up = raw.upper()
+                if ":" in up:
+                    d_s, st_s = [x.strip() for x in up.split(":", 1)]
+                    if not d_s.isdigit() or st_s not in {"G", "R", "O", "W"}:
+                        await interaction.response.send_message("❌ Format: `dzien:stan` (np. `25:G`).", ephemeral=True)
+                        return
+                    cal[max(0, min(30, int(d_s) - 1))] = st_s
+                elif len(up) == 31 and set(up) <= {"G", "R", "O", "W"}:
+                    cal = list(up)
+                else:
+                    await interaction.response.send_message("❌ Podaj `dzien:stan` lub 31 znaków G/R/O/W.", ephemeral=True)
+                    return
+                await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), self.panel_view.target.id))
+                await conn.commit()
+            await self.panel_view.refresh_panel(interaction)
+            return
 
         try:
-            msgs_in = _int_or_none(parts_a[1]) if len(parts_a) > 1 else None
-            closed_in = _int_or_none(parts_a[2]) if len(parts_a) > 2 else None
-            parts_b = [p.strip() for p in self.norma_pkt.value.split("|")]
-            pct_in = _int_or_none(parts_b[0]) if len(parts_b) > 0 else None
-            pts_in = _int_or_none(parts_b[1]) if len(parts_b) > 1 else None
+            num = int(raw)
         except ValueError:
-            await interaction.response.send_message("❌ Błędny format liczb w oknie edycji statystyk.", ephemeral=True)
+            await interaction.response.send_message("❌ Podaj poprawną liczbę całkowitą.", ephemeral=True)
             return
 
         async with connect_db() as conn:
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (self.target.id,))
-            cur = await conn.execute(
-                "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
-                (self.target.id,),
-            )
-            d_msgs, d_closed, d_pct, w_pts, cal_json = await cur.fetchone()
-
-            def _apply(curr: int, inp: int | None) -> int:
-                if inp is None:
-                    return curr
-                return max(0, curr + inp if is_add else inp)
-
-            new_msgs = _apply(d_msgs, msgs_in)
-            new_closed = _apply(d_closed, closed_in)
-            new_pct = _apply(d_pct, pct_in)
-            new_pts = _apply(w_pts, pts_in)
-
-            cal = json.loads(cal_json or "[]")
-            while len(cal) < 31:
-                cal.append("W")
-
-            raw_cal = (self.kalendarz.value or "").strip().upper()
-            if raw_cal:
-                if ":" in raw_cal:
-                    d_part, s_part = [x.strip() for x in raw_cal.split(":", 1)]
-                    if d_part.isdigit() and s_part in {"G", "R", "O", "W"}:
-                        cal[max(0, min(30, int(d_part) - 1))] = s_part
-                elif len(raw_cal) == 31 and set(raw_cal) <= {"G", "R", "O", "W"}:
-                    cal = list(raw_cal)
-
-            await conn.execute(
-                """UPDATE staff_stats
-                   SET daily_msgs = ?, daily_closed = ?, daily_norm_pct = ?, weekly_points = ?, calendar_json = ?
-                   WHERE user_id = ?""",
-                (new_msgs, new_closed, new_pct, new_pts, json.dumps(cal), self.target.id),
-            )
-            if self.desired_rank is not None:
-                await rebalance_staff_ranks(conn, self.target.id, self.desired_rank)
+            if self.field == "rank":
+                await rebalance_staff_ranks(conn, self.panel_view.target.id, max(1, num))
+            else:
+                col_map = {
+                    "daily_msgs": "daily_msgs",
+                    "daily_closed": "daily_closed",
+                    "daily_norm_pct": "daily_norm_pct",
+                    "weekly_points": "weekly_points",
+                }
+                col = col_map[self.field]
+                cur = await conn.execute(f"SELECT {col} FROM staff_stats WHERE user_id = ?", (self.panel_view.target.id,))
+                curr = (await cur.fetchone())[0]
+                new_val = max(0, curr + num if self.mode == "add" else num)
+                await conn.execute(f"UPDATE staff_stats SET {col} = ? WHERE user_id = ?", (new_val, self.panel_view.target.id))
             await conn.commit()
 
-        rank_info = f", miejsce=`#{self.desired_rank}`" if self.desired_rank is not None else ""
-        await interaction.response.send_message(
-            f"✅ Zapisano statystyki {self.target.mention} (`{mode}`): msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`{rank_info}.",
-            ephemeral=True,
-        )
+        await self.panel_view.refresh_panel(interaction)
+
+
+class StatyActionSelect(discord.ui.Select):
+    def __init__(self, panel_view: "StatyEditorView"):
+        self.panel_view = panel_view
+        options = [
+            discord.SelectOption(label="Ustaw wiadomości (dzisiaj)", value="set:daily_msgs", emoji="💬"),
+            discord.SelectOption(label="Dodaj wiadomości", value="add:daily_msgs", emoji="➕"),
+            discord.SelectOption(label="Ustaw zamknięte tickety", value="set:daily_closed", emoji="🎫"),
+            discord.SelectOption(label="Ustaw normę %", value="set:daily_norm_pct", emoji="📈"),
+            discord.SelectOption(label="Dodaj normę %", value="add:daily_norm_pct", emoji="📊"),
+            discord.SelectOption(label="Ustaw punkty tygodniowe", value="set:weekly_points", emoji="🏆"),
+            discord.SelectOption(label="Dodaj punkty", value="add:weekly_points", emoji="⭐"),
+            discord.SelectOption(label="Zmień miejsce w topce", value="set:rank", emoji="🥇"),
+            discord.SelectOption(label="Edytuj kalendarz (dzień:stan/31)", value="set:calendar", emoji="📅"),
+        ]
+        super().__init__(placeholder="Wybierz parametr do zmiany...", options=options, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        mode, field = self.values[0].split(":", 1)
+        data = await _fetch_staff_stat_row(self.panel_view.target.id)
+        rank, _ = await _get_staff_rank(self.panel_view.target.id)
+        day_idx = max(0, min(30, now_pl().day - 1))
+
+        labels = {
+            "daily_msgs": ("Wiadomości dzisiaj", str(data["daily_msgs"])),
+            "daily_closed": ("Zamknięte tickety dzisiaj", str(data["daily_closed"])),
+            "daily_norm_pct": ("Norma % dzisiaj", str(data["daily_norm_pct"])),
+            "weekly_points": ("Punkty tygodniowe", str(data["weekly_points"])),
+            "rank": ("Miejsce w topce (1, 2, 3...)", str(rank)),
+            "calendar": ("Kalendarz (25:G lub 31 znaków)", f"{now_pl().day}:{data['calendar'][day_idx]}"),
+        }
+        lbl, default_val = labels[field]
+        if mode == "add":
+            default_val = "10" if field != "weekly_points" else "20"
+        await interaction.response.send_modal(StatyFieldValueModal(self.panel_view, field, mode, lbl, default_val))
+
+
+class StatyEditorView(discord.ui.View):
+    def __init__(self, target: discord.Member):
+        super().__init__(timeout=300)
+        self.target = target
+        self.add_item(StatyActionSelect(self))
+
+    async def refresh_panel(self, interaction: discord.Interaction):
+        data = await _fetch_staff_stat_row(self.target.id)
+        rank, total = await _get_staff_rank(self.target.id)
+        embed = build_staty_gui_embed(interaction.guild, self.target, data, rank, total)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
+
+    async def _set_today_cal(self, interaction: discord.Interaction, state: str):
+        day_idx = max(0, min(30, now_pl().day - 1))
+        async with connect_db() as conn:
+            cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (self.target.id,))
+            row = await cur.fetchone()
+            cal = json.loads((row[0] if row else "[]") or "[]")
+            while len(cal) < 31:
+                cal.append("W")
+            cal[day_idx] = state
+            await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), self.target.id))
+            await conn.commit()
+        await self.refresh_panel(interaction)
+
+    @discord.ui.button(label="Dziś 🟩", style=discord.ButtonStyle.success, row=1)
+    async def cal_g(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._set_today_cal(interaction, "G")
+
+    @discord.ui.button(label="Dziś 🟧", style=discord.ButtonStyle.secondary, row=1)
+    async def cal_o(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._set_today_cal(interaction, "O")
+
+    @discord.ui.button(label="Dziś 🟥", style=discord.ButtonStyle.danger, row=1)
+    async def cal_r(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._set_today_cal(interaction, "R")
+
+    @discord.ui.button(label="Wyzeruj dzień", style=discord.ButtonStyle.secondary, row=2)
+    async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with connect_db() as conn:
+            await conn.execute(
+                "UPDATE staff_stats SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0 WHERE user_id = ?",
+                (self.target.id,),
+            )
+            await conn.commit()
+        await self.refresh_panel(interaction)
+
+    @discord.ui.button(label="Wyzeruj pkt tyg.", style=discord.ButtonStyle.secondary, row=2)
+    async def reset_week(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with connect_db() as conn:
+            await conn.execute("UPDATE staff_stats SET weekly_points = 0 WHERE user_id = ?", (self.target.id,))
+            await conn.commit()
+        await self.refresh_panel(interaction)
+
+    @discord.ui.button(label="Sync topki i staty", style=discord.ButtonStyle.primary, row=2)
+    async def force_sync(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        await _run_sync_once()
+        await self.refresh_panel(interaction)
 
 
 # ---------------- STATYSTYKI ADMINISTRACJI ----------------
@@ -1277,8 +1406,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 
 
 # ---------------- PĘTLA CO 1 MINUTĘ + 00:00 ----------------
-@tasks.loop(minutes=1)
-async def sync_loop():
+async def _run_sync_once():
     if _sync_lock.locked():
         return
     async with _sync_lock:
@@ -1401,6 +1529,11 @@ async def sync_loop():
             await conn.commit()
 
 
+@tasks.loop(minutes=1)
+async def sync_loop():
+    await _run_sync_once()
+
+
 # ---------------- KOMENDY SLASH ----------------
 @bot.tree.command(name="panel", description="Wysyła panel (weryfikacja / tickety / media)")
 @app_commands.describe(typ="weryfikacja, tickety lub media")
@@ -1517,26 +1650,25 @@ async def staty_sync(interaction: discord.Interaction):
     await interaction.response.send_message(f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
 
 
-@bot.tree.command(name="staty_edytuj", description="Otwiera okno pełnej edycji statystyk, normy i kalendarza administratora")
+@bot.tree.command(name="staty_edytuj", description="Otwiera interaktywne GUI pełnej edycji statystyk administratora")
 @app_commands.describe(admin="Administrator do edycji", miejsce="Opcjonalne miejsce w topce (np. 1, 2, 3)")
 async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, miejsce: int | None = None):
+    if not interaction.guild:
+        return
     if not isinstance(interaction.user, discord.Member) or not any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles):
         await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
 
-    async with connect_db() as conn:
-        await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (admin.id,))
-        cur = await conn.execute(
-            "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
-            (admin.id,),
-        )
-        d_msgs, d_closed, d_pct, w_pts, cal_json = await cur.fetchone()
-        await conn.commit()
+    if miejsce is not None:
+        async with connect_db() as conn:
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (admin.id,))
+            await rebalance_staff_ranks(conn, admin.id, max(1, miejsce))
+            await conn.commit()
 
-    cal = json.loads(cal_json or "[]")
-    day_idx = max(0, min(30, now_pl().day - 1))
-    cal_hint = f"{now_pl().day}:{cal[day_idx]}" if day_idx < len(cal) else f"{now_pl().day}:O"
-    await interaction.response.send_modal(StatyEditModal(admin, d_msgs, d_closed, d_pct, w_pts, cal_hint, desired_rank=miejsce))
+    data = await _fetch_staff_stat_row(admin.id)
+    rank, total = await _get_staff_rank(admin.id)
+    embed = build_staty_gui_embed(interaction.guild, admin, data, rank, total)
+    await interaction.response.send_message(embed=embed, view=StatyEditorView(admin), ephemeral=True)
 
 
 @bot.tree.command(name="wyniki", description="Wysyła wynik rekrutacji / II etapu")
