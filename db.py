@@ -3,8 +3,18 @@ import aiosqlite
 DB_PATH = "combohub.db"
 
 
+async def _ensure_column(db: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
+    cur = await db.execute(f"PRAGMA table_info({table})")
+    cols = {row[1] for row in await cur.fetchall()}
+    if column not in cols:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=30.0) as db:
+        await db.execute("PRAGMA journal_mode=WAL;")
+        await db.execute("PRAGMA busy_timeout=30000;")
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS guild_counters (
                 guild_id INTEGER PRIMARY KEY,
@@ -72,4 +82,8 @@ async def init_db():
                 detail TEXT NOT NULL
             )
         """)
+
+        await _ensure_column(db, "media_applications", "message_id", "INTEGER")
+        await _ensure_column(db, "media_applications", "claimed_by", "INTEGER")
+        await _ensure_column(db, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
         await db.commit()
