@@ -43,6 +43,9 @@ _sync_lock = asyncio.Lock()
 _role_log_buffer: dict[tuple[int, int], dict] = {}
 _channel_rename_cooldown: dict[int, float] = {}
 _channel_action_lock: dict[int, asyncio.Lock] = {}
+_seen_audit_ids: set[int] = set()
+_audit_bootstrapped: set[int] = set()
+_msg_log_cooldown: dict[int, float] = {}
 
 
 def _get_channel_lock(channel_id: int) -> asyncio.Lock:
@@ -59,6 +62,23 @@ def connect_db():
 
 def now_pl() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+
+
+def _format_duration(td: datetime.timedelta) -> str:
+    total_sec = max(0, int(td.total_seconds()))
+    days, rem = divmod(total_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if seconds and not days:
+        parts.append(f"{seconds}s")
+    return " ".join(parts) or "0s"
 
 
 def _ticket_cat_meta(cat_key: str) -> tuple[str, str, str, int]:
@@ -288,18 +308,30 @@ async def send_ticket_log(guild: discord.Guild, embed: discord.Embed, *, avatar_
         pass
 
 
-async def _find_audit_actor(
+async def _find_audit_entry(
     guild: discord.Guild,
     action: discord.AuditLogAction,
     target_id: int | None = None,
-) -> discord.abc.User | None:
+) -> discord.AuditLogEntry | None:
     try:
-        async for entry in guild.audit_logs(limit=6, action=action):
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        async for entry in guild.audit_logs(limit=8, action=action):
+            if (now_utc - entry.created_at).total_seconds() > 25:
+                continue
             if target_id is None or (entry.target and entry.target.id == target_id):
-                return entry.user
-    except discord.Forbidden:
+                return entry
+    except (discord.Forbidden, discord.HTTPException):
         return None
     return None
+
+
+def _permission_diff_lines(before_perms: discord.Permissions, after_perms: discord.Permissions) -> list[str]:
+    lines: list[str] = []
+    for name, b_val in before_perms:
+        a_val = getattr(after_perms, name, False)
+        if b_val != a_val:
+            lines.append(f"• `{name}`: `{'TAK' if b_val else 'NIE'}` → `{'TAK' if a_val else 'NIE'}`")
+    return lines
 
 
 def _summarize_overwrites(
@@ -328,8 +360,87 @@ def _summarize_overwrites(
                 if b_state != a_state:
                     diffs.append(f"{perm_name}: {b_state} → {a_state}")
             if diffs:
-                changes.append(f"• {target_label}: " + ", ".join(diffs[:6]))
-    return changes[:8]
+                changes.append(f"• {target_label}: " + ", ".join(diffs[:10]))
+    return changes[:12]
+
+
+def _extract_pings(message: discord.Message) -> list[str]:
+    pings: list[str] = []
+    if message.mention_everyone:
+        pings.append("@everyone / @here")
+    for u in message.mentions:
+        if u.id != message.author.id:
+            pings.append(f"{u.mention} (`{u.id}`)")
+    for r in message.role_mentions:
+        pings.append(f"{r.mention} (`{r.id}`)")
+    return pings
+
+
+async def _poll_audit_stream(guild: discord.Guild):
+    if not cfg.LOG_AUDIT_STREAM or guild.id != cfg.MAIN_GUILD_ID:
+        return
+    try:
+        entries = [entry async for entry in guild.audit_logs(limit=25)]
+    except (discord.Forbidden, discord.HTTPException):
+        return
+
+    if guild.id not in _audit_bootstrapped:
+        for e in entries:
+            _seen_audit_ids.add(e.id)
+        _audit_bootstrapped.add(guild.id)
+        return
+
+    new_entries = [e for e in reversed(entries) if e.id not in _seen_audit_ids]
+    for entry in new_entries:
+        _seen_audit_ids.add(entry.id)
+        if len(_seen_audit_ids) > 5000:
+            _seen_audit_ids.clear()
+
+        action_name = entry.action.name.lower()
+        if action_name in {
+            "member_role_update", "member_kick", "member_ban_add", "member_ban_remove",
+            "member_move", "member_disconnect", "channel_create", "channel_delete",
+            "channel_update", "overwrite_create", "overwrite_update", "overwrite_delete",
+            "role_create", "role_delete", "role_update", "guild_update", "message_delete",
+            "invite_create", "invite_delete",
+        }:
+            continue
+
+        actor = entry.user
+        target_txt = ""
+        if entry.target:
+            target_txt = getattr(entry.target, "mention", None) or f"`{getattr(entry.target, 'name', entry.target.id)}` (`{entry.target.id}`)"
+
+        details: list[str] = []
+        if entry.reason:
+            details.append(f"**Powód:** `{entry.reason}`")
+        if entry.changes:
+            try:
+                for attr in dir(entry.changes.before):
+                    if attr.startswith("_"):
+                        continue
+                    bv = getattr(entry.changes.before, attr, None)
+                    av = getattr(entry.changes.after, attr, None)
+                    if bv != av and not callable(bv):
+                        details.append(f"• `{attr}`: `{bv}` → `{av}`")
+            except Exception:
+                pass
+
+        desc = (
+            f"**Akcja (Dziennik zdarzeń):** `{entry.action.name}`\n"
+            f"**Kto:** {actor.mention if actor else 'nieznany'}\n"
+            + (f"**Cel:** {target_txt}\n" if target_txt else "")
+            + ("\n".join(details[:10]) if details else "")
+        )
+        embed = discord.Embed(
+            title=f"📒 Dziennik zdarzeń — {entry.action.name.replace('_', ' ').title()}",
+            description=desc[:4000],
+            color=discord.Color.dark_teal(),
+            timestamp=now_pl(),
+        )
+        if actor:
+            embed.set_author(name=f"Wykonawca: {actor.display_name}", icon_url=actor.display_avatar.url)
+        await send_general_log(guild, embed)
 
 
 # ---------------- WERYFIKACJA ----------------
@@ -1342,23 +1453,29 @@ async def _flush_role_log(guild: discord.Guild, user_id: int):
         return
 
     member = guild.get_member(user_id)
-    added_ids = data["added"]
-    removed_ids = data["removed"]
+    added_ids = sorted(data["added"])
+    removed_ids = sorted(data["removed"])
     if not added_ids and not removed_ids:
         return
 
-    actor = await _find_audit_actor(guild, discord.AuditLogAction.member_role_update, user_id)
-    added_txt = ", ".join(f"<@&{rid}>" for rid in sorted(added_ids)) or "brak"
-    removed_txt = ", ".join(f"<@&{rid}>" for rid in sorted(removed_ids)) or "brak"
+    entry = await _find_audit_entry(guild, discord.AuditLogAction.member_role_update, user_id)
+    actor = entry.user if entry else None
+    reason_line = f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else ""
+
+    lines = [
+        f"**Użytkownik:** {member.mention if member else f'<@{user_id}>'} (`{user_id}`)",
+        f"**Zmienił:** {actor.mention if actor else 'nieznany / bot'}{reason_line}",
+    ]
+    if added_ids:
+        added_list = "\n".join(f"• <@&{rid}>" for rid in added_ids)
+        lines.append(f"**Dodano rangi ({len(added_ids)}):**\n{added_list}")
+    if removed_ids:
+        removed_list = "\n".join(f"• <@&{rid}>" for rid in removed_ids)
+        lines.append(f"**Zabrano rangi ({len(removed_ids)}):**\n{removed_list}")
 
     embed = discord.Embed(
-        title="🛡️ Zmiana ról",
-        description=(
-            f"**Użytkownik:** {member.mention if member else f'<@{user_id}>'} (`{user_id}`)\n"
-            f"**Zmienił:** {actor.mention if actor else 'nieznany / bot'}\n"
-            f"**Dodano ({len(added_ids)}):** {added_txt}\n"
-            f"**Usunięto ({len(removed_ids)}):** {removed_txt}"
-        ),
+        title="🛡️ Zmiana ról (zbiorczo)",
+        description="\n".join(lines)[:4000],
         color=discord.Color.blurple(),
         timestamp=now_pl(),
     )
@@ -1397,6 +1514,7 @@ async def on_ready():
     main_guild = bot.get_guild(cfg.MAIN_GUILD_ID)
     if main_guild:
         await sync_all_staff_stat_channels(main_guild)
+        await _poll_audit_stream(main_guild)
 
     if not sync_loop.is_running():
         sync_loop.start()
@@ -1435,13 +1553,30 @@ async def on_member_join(member: discord.Member):
         embed.set_footer(text="ComboHub.pl")
         await ch.send(content=member.mention, embed=embed, files=files)
 
+    created_pl = member.created_at.astimezone(datetime.timezone(datetime.timedelta(hours=1)))
+    account_age = _format_duration(datetime.datetime.now(datetime.timezone.utc) - member.created_at)
+    join_embed = discord.Embed(
+        title="📥 Nowy członek na serwerze",
+        description=(
+            f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
+            f"**Typ konta:** `{'Bot' if member.bot else 'Gracz'}`\n"
+            f"**Konto utworzone:** `{created_pl.strftime('%d.%m.%Y %H:%M')}` (`{account_age}`)\n"
+            f"**Liczba osób:** `{member_count}`"
+        ),
+        color=discord.Color.green(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(member.guild, join_embed, avatar_user=member)
+
     if member.bot:
-        actor = await _find_audit_actor(member.guild, discord.AuditLogAction.bot_add, member.id)
+        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.bot_add, member.id)
+        actor = entry.user if entry else None
         bot_embed = discord.Embed(
             title="🤖 Dodano bota na serwer",
             description=(
                 f"**Bot:** {member.mention} (`{member.id}`)\n"
                 f"**Dodał:** {actor.mention if actor else 'nieznany'}"
+                + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
             ),
             color=discord.Color.blurple(),
             timestamp=now_pl(),
@@ -1453,16 +1588,20 @@ async def on_member_join(member: discord.Member):
 async def on_member_remove(member: discord.Member):
     if member.guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(member.guild, discord.AuditLogAction.kick, member.id)
-    kind = "Wyrzucono / kick" if actor else "Wyjście z serwera"
+    entry = await _find_audit_entry(member.guild, discord.AuditLogAction.kick, member.id)
+    actor = entry.user if entry else None
+    kind = "Wyrzucono z serwera (kick)" if actor else "Wyjście z serwera"
+    desc = (
+        f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
+        f"**Nick:** `{member.display_name}`\n"
+        f"**Kto wyrzucił:** {actor.mention if actor else 'opuścił serwer samodzielnie'}"
+    )
+    if entry and entry.reason:
+        desc += f"\n**Powód:** `{entry.reason}`"
     embed = discord.Embed(
         title=f"🚪 {kind}",
-        description=(
-            f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
-            f"**Nick:** `{member.display_name}`\n"
-            f"**Powód / sprawca:** {actor.mention if actor else 'opuścił serwer samodzielnie'}"
-        ),
-        color=discord.Color.dark_grey(),
+        description=desc,
+        color=discord.Color.orange() if actor else discord.Color.dark_grey(),
         timestamp=now_pl(),
     )
     if actor:
@@ -1474,13 +1613,17 @@ async def on_member_remove(member: discord.Member):
 async def on_member_ban(guild: discord.Guild, user: discord.User):
     if guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(guild, discord.AuditLogAction.ban, user.id)
+    entry = await _find_audit_entry(guild, discord.AuditLogAction.ban, user.id)
+    actor = entry.user if entry else None
+    desc = (
+        f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
+        f"**Nałożył ban:** {actor.mention if actor else 'nieznany / bot'}"
+    )
+    if entry and entry.reason:
+        desc += f"\n**Powód:** `{entry.reason}`"
     embed = discord.Embed(
         title="🔨 Ban na serwerze",
-        description=(
-            f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
-            f"**Nałożył:** {actor.mention if actor else 'nieznany / bot'}"
-        ),
+        description=desc,
         color=discord.Color.dark_red(),
         timestamp=now_pl(),
     )
@@ -1493,13 +1636,17 @@ async def on_member_ban(guild: discord.Guild, user: discord.User):
 async def on_member_unban(guild: discord.Guild, user: discord.User):
     if guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(guild, discord.AuditLogAction.unban, user.id)
+    entry = await _find_audit_entry(guild, discord.AuditLogAction.unban, user.id)
+    actor = entry.user if entry else None
+    desc = (
+        f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
+        f"**Zdjął ban:** {actor.mention if actor else 'nieznany / bot'}"
+    )
+    if entry and entry.reason:
+        desc += f"\n**Powód:** `{entry.reason}`"
     embed = discord.Embed(
         title="🔓 Odbanowano użytkownika",
-        description=(
-            f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
-            f"**Zdjął ban:** {actor.mention if actor else 'nieznany / bot'}"
-        ),
+        description=desc,
         color=discord.Color.green(),
         timestamp=now_pl(),
     )
@@ -1514,7 +1661,8 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         return
 
     if before.nick != after.nick:
-        actor = await _find_audit_actor(after.guild, discord.AuditLogAction.member_update, after.id)
+        entry = await _find_audit_entry(after.guild, discord.AuditLogAction.member_update, after.id)
+        actor = entry.user if entry else None
         embed = discord.Embed(
             title="🏷️ Zmiana nicku",
             description=(
@@ -1522,6 +1670,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 f"**Kto zmienił:** {actor.mention if actor else 'samodzielnie / nieznany'}\n"
                 f"**Nick przed:** `{before.nick or before.name}`\n"
                 f"**Nick po:** `{after.nick or after.name}`"
+                + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
             ),
             color=discord.Color.teal(),
             timestamp=now_pl(),
@@ -1531,15 +1680,19 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         await send_general_log(after.guild, embed, avatar_user=after)
 
     if before.timed_out_until != after.timed_out_until:
-        actor = await _find_audit_actor(after.guild, discord.AuditLogAction.member_update, after.id)
+        entry = await _find_audit_entry(after.guild, discord.AuditLogAction.member_update, after.id)
+        actor = entry.user if entry else None
         if after.timed_out_until:
-            until_str = after.timed_out_until.astimezone(datetime.timezone(datetime.timedelta(hours=1))).strftime("%d.%m.%Y %H:%M")
+            until_pl = after.timed_out_until.astimezone(datetime.timezone(datetime.timedelta(hours=1)))
+            dur_txt = _format_duration(after.timed_out_until - datetime.datetime.now(datetime.timezone.utc))
             embed = discord.Embed(
                 title="⏳ Przerwa / Auto-mute (timeout)",
                 description=(
                     f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
                     f"**Nałożył:** {actor.mention if actor else 'Auto-mod / bot'}\n"
-                    f"**Koniec przerwy:** `{until_str}`"
+                    f"**Na jak długo:** `{dur_txt}`\n"
+                    f"**Koniec przerwy:** `{until_pl.strftime('%d.%m.%Y %H:%M')}`"
+                    + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
                 ),
                 color=discord.Color.red(),
                 timestamp=now_pl(),
@@ -1550,6 +1703,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                 description=(
                     f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
                     f"**Zdjął:** {actor.mention if actor else 'nieznany / bot'}"
+                    + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
                 ),
                 color=discord.Color.green(),
                 timestamp=now_pl(),
@@ -1597,25 +1751,33 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         )
         await send_general_log(member.guild, embed, avatar_user=member)
     elif before.channel is not None and after.channel is None:
-        actor = await _find_audit_actor(member.guild, discord.AuditLogAction.member_disconnect, member.id)
-        desc = f"**Użytkownik:** {member.mention} (`{member.id}`)\n**Kanał:** {before.channel.mention}"
+        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_disconnect, member.id)
+        actor = entry.user if entry else None
+        desc = f"**Użytkownik:** {member.mention} (`{member.id}`)\n**Z kanału:** {before.channel.mention}"
         if actor:
             desc += f"\n**Rozłączył:** {actor.mention}"
+        if entry and entry.reason:
+            desc += f"\n**Powód:** `{entry.reason}`"
         embed = discord.Embed(title="🔇 Opuszczono kanał głosowy", description=desc, color=discord.Color.dark_grey(), timestamp=now_pl())
         await send_general_log(member.guild, embed, avatar_user=member)
     elif before.channel != after.channel and before.channel and after.channel:
-        actor = await _find_audit_actor(member.guild, discord.AuditLogAction.member_move, member.id)
+        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_move, member.id)
+        actor = entry.user if entry else None
         desc = (
-            f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
-            f"**Z kanału:** {before.channel.mention}\n"
-            f"**Na kanał:** {after.channel.mention}"
+            f"**Kogo przeniesiono:** {member.mention} (`{member.id}`)\n"
+            f"**Z kanału:** {before.channel.mention} (`{before.channel.id}`)\n"
+            f"**Na kanał:** {after.channel.mention} (`{after.channel.id}`)\n"
+            f"**Kto przeniósł:** {actor.mention if actor else 'samodzielnie / nieznany'}"
         )
+        if entry and entry.reason:
+            desc += f"\n**Powód:** `{entry.reason}`"
+        embed = discord.Embed(title="🔀 Przeniesiono na kanale głosowym", description=desc, color=discord.Color.blurple(), timestamp=now_pl())
         if actor:
-            desc += f"\n**Przeniósł:** {actor.mention}"
-        embed = discord.Embed(title="🔀 Zmiana kanału głosowego", description=desc, color=discord.Color.blurple(), timestamp=now_pl())
+            embed.set_author(name=f"Przeniósł: {actor.display_name}", icon_url=actor.display_avatar.url)
         await send_general_log(member.guild, embed, avatar_user=member)
     elif before.mute != after.mute or before.deaf != after.deaf:
-        actor = await _find_audit_actor(member.guild, discord.AuditLogAction.member_update, member.id)
+        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_update, member.id)
+        actor = entry.user if entry else None
         embed = discord.Embed(
             title="🎙️ Zmiana stanu głosowego (server mute/deaf)",
             description=(
@@ -1623,6 +1785,7 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 f"**Kto zmienił:** {actor.mention if actor else 'nieznany'}\n"
                 f"**Mute:** `{before.mute}` → `{after.mute}`\n"
                 f"**Deaf:** `{before.deaf}` → `{after.deaf}`"
+                + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
             ),
             color=discord.Color.orange(),
             timestamp=now_pl(),
@@ -1634,13 +1797,15 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
 async def on_guild_channel_create(channel: discord.abc.GuildChannel):
     if channel.guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+    entry = await _find_audit_entry(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+    actor = entry.user if entry else None
     embed = discord.Embed(
         title="➕ Utworzono kanał",
         description=(
             f"**Kanał:** {channel.mention} (`{channel.name}`, `{channel.id}`)\n"
             f"**Typ:** `{type(channel).__name__}`\n"
             f"**Utworzył:** {actor.mention if actor else 'nieznany'}"
+            + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
         ),
         color=discord.Color.green(),
         timestamp=now_pl(),
@@ -1652,13 +1817,15 @@ async def on_guild_channel_create(channel: discord.abc.GuildChannel):
 async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
     if channel.guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+    entry = await _find_audit_entry(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+    actor = entry.user if entry else None
     embed = discord.Embed(
         title="➖ Usunięto kanał",
         description=(
             f"**Nazwa:** `#{channel.name}` (`{channel.id}`)\n"
             f"**Typ:** `{type(channel).__name__}`\n"
             f"**Usunął:** {actor.mention if actor else 'nieznany'}"
+            + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
         ),
         color=discord.Color.red(),
         timestamp=now_pl(),
@@ -1684,16 +1851,25 @@ async def on_guild_channel_update(before: discord.abc.GuildChannel, after: disco
     if not diffs and not ow_changes:
         return
 
-    actor = await _find_audit_actor(after.guild, discord.AuditLogAction.overwrite_update, after.id) or await _find_audit_actor(
-        after.guild, discord.AuditLogAction.channel_update, after.id
+    entry = (
+        await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_update, after.id)
+        or await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_create, after.id)
+        or await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_delete, after.id)
+        or await _find_audit_entry(after.guild, discord.AuditLogAction.channel_update, after.id)
     )
+    actor = entry.user if entry else None
     desc = f"**Kanał:** {after.mention} (`{after.id}`)\n**Zmienił:** {actor.mention if actor else 'nieznany'}"
+    if entry and entry.reason:
+        desc += f"\n**Powód:** `{entry.reason}`"
     if diffs:
         desc += "\n" + "\n".join(diffs)
     if ow_changes:
-        desc += "\n**Uprawnienia:**\n" + "\n".join(ow_changes)
+        desc += "\n**Uprawnienia kanału:**\n" + "\n".join(ow_changes)
 
-    embed = discord.Embed(title="⚙️ Zmiana ustawień kanału", description=desc[:4000], color=discord.Color.blurple(), timestamp=now_pl())
+    title = "🔐 Zmiana uprawnień kanału" if ow_changes and not diffs else "⚙️ Zmiana ustawień kanału"
+    embed = discord.Embed(title=title, description=desc[:4000], color=discord.Color.blurple(), timestamp=now_pl())
+    if actor:
+        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
     await send_general_log(after.guild, embed)
 
 
@@ -1701,7 +1877,8 @@ async def on_guild_channel_update(before: discord.abc.GuildChannel, after: disco
 async def on_guild_role_create(role: discord.Role):
     if role.guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
+    entry = await _find_audit_entry(role.guild, discord.AuditLogAction.role_create, role.id)
+    actor = entry.user if entry else None
     embed = discord.Embed(
         title="🆕 Utworzono rolę",
         description=f"**Rola:** {role.mention} (`{role.name}`, `{role.id}`)\n**Utworzył:** {actor.mention if actor else 'nieznany'}",
@@ -1715,7 +1892,8 @@ async def on_guild_role_create(role: discord.Role):
 async def on_guild_role_delete(role: discord.Role):
     if role.guild.id != cfg.MAIN_GUILD_ID:
         return
-    actor = await _find_audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
+    entry = await _find_audit_entry(role.guild, discord.AuditLogAction.role_delete, role.id)
+    actor = entry.user if entry else None
     embed = discord.Embed(
         title="🗑️ Usunięto rolę",
         description=f"**Nazwa:** `{role.name}` (`{role.id}`)\n**Usunął:** {actor.mention if actor else 'nieznany'}",
@@ -1738,17 +1916,31 @@ async def on_guild_role_update(before: discord.Role, after: discord.Role):
         diffs.append(f"**Wyświetlanie osobno:** `{before.hoist}` → `{after.hoist}`")
     if before.mentionable != after.mentionable:
         diffs.append(f"**Wzmiankowanie:** `{before.mentionable}` → `{after.mentionable}`")
+
+    perm_diffs: list[str] = []
     if before.permissions != after.permissions:
-        diffs.append("**Uprawnienia roli:** zmieniono")
+        perm_diffs = _permission_diff_lines(before.permissions, after.permissions)
+        diffs.append(f"**Uprawnienia roli:** zmieniono ({len(perm_diffs)})")
+
     if not diffs:
         return
-    actor = await _find_audit_actor(after.guild, discord.AuditLogAction.role_update, after.id)
+    entry = await _find_audit_entry(after.guild, discord.AuditLogAction.role_update, after.id)
+    actor = entry.user if entry else None
+    desc = (
+        f"**Rola:** {after.mention} (`{after.name}`, `{after.id}`)\n"
+        f"**Zmienił:** {actor.mention if actor else 'nieznany'}\n"
+        + "\n".join(diffs)
+    )
+    if perm_diffs:
+        desc += "\n**Szczegóły uprawnień:**\n" + "\n".join(perm_diffs[:15])
     embed = discord.Embed(
-        title="🛡️ Zmieniono rolę",
-        description=f"**Rola:** {after.mention} (`{after.id}`)\n**Zmienił:** {actor.mention if actor else 'nieznany'}\n" + "\n".join(diffs),
+        title="🛡️ Zmieniono rolę / uprawnienia",
+        description=desc[:4000],
         color=discord.Color.blurple(),
         timestamp=now_pl(),
     )
+    if actor:
+        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
     await send_general_log(after.guild, embed)
 
 
@@ -1761,20 +1953,99 @@ async def on_guild_update(before: discord.Guild, after: discord.Guild):
         diffs.append(f"**Nazwa:** `{before.name}` → `{after.name}`")
     if before.verification_level != after.verification_level:
         diffs.append(f"**Weryfikacja:** `{before.verification_level}` → `{after.verification_level}`")
+    if before.afk_channel != after.afk_channel:
+        diffs.append(f"**Kanał AFK:** `{before.afk_channel}` → `{after.afk_channel}`")
+    if before.afk_timeout != after.afk_timeout:
+        diffs.append(f"**Czas AFK:** `{before.afk_timeout}s` → `{after.afk_timeout}s`")
+    if before.default_notifications != after.default_notifications:
+        diffs.append(f"**Powiadomienia:** `{before.default_notifications}` → `{after.default_notifications}`")
+    if before.explicit_content_filter != after.explicit_content_filter:
+        diffs.append(f"**Filtr treści:** `{before.explicit_content_filter}` → `{after.explicit_content_filter}`")
     if before.icon != after.icon:
         diffs.append("**Ikona serwera:** zmieniono")
     if before.banner != after.banner:
         diffs.append("**Baner serwera:** zmieniono")
+    if before.splash != after.splash:
+        diffs.append("**Zaproszenie (splash):** zmieniono")
     if not diffs:
         return
-    actor = await _find_audit_actor(after, discord.AuditLogAction.guild_update, None)
+    entry = await _find_audit_entry(after, discord.AuditLogAction.guild_update, None)
+    actor = entry.user if entry else None
     embed = discord.Embed(
-        title="🏛️ Zmiana ustawień serwera",
+        title="🏛️ Zmiana profilu / ustawień serwera",
         description=f"**Zmienił:** {actor.mention if actor else 'nieznany'}\n" + "\n".join(diffs),
         color=discord.Color.gold(),
         timestamp=now_pl(),
     )
+    if actor:
+        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
     await send_general_log(after, embed)
+
+
+@bot.event
+async def on_invite_create(invite: discord.Invite):
+    if not invite.guild or invite.guild.id != cfg.MAIN_GUILD_ID:
+        return
+    inviter = invite.inviter
+    embed = discord.Embed(
+        title="🔗 Utworzono zaproszenie",
+        description=(
+            f"**Kod:** `{invite.code}`\n"
+            f"**Kanał:** {invite.channel.mention if invite.channel else 'brak'}\n"
+            f"**Utworzył:** {inviter.mention if inviter else 'nieznany'}\n"
+            f"**Max użyć:** `{invite.max_uses or '∞'}` • **Wygasa:** `{invite.max_age or 'nigdy'}s`"
+        ),
+        color=discord.Color.teal(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(invite.guild, embed, avatar_user=inviter)
+
+
+@bot.event
+async def on_invite_delete(invite: discord.Invite):
+    if not invite.guild or invite.guild.id != cfg.MAIN_GUILD_ID:
+        return
+    entry = await _find_audit_entry(invite.guild, discord.AuditLogAction.invite_delete, None)
+    actor = entry.user if entry else None
+    embed = discord.Embed(
+        title="❌ Usunięto zaproszenie",
+        description=(
+            f"**Kod:** `{invite.code}`\n"
+            f"**Kanał:** {invite.channel.mention if invite.channel else 'brak'}\n"
+            f"**Usunął:** {actor.mention if actor else 'nieznany'}"
+        ),
+        color=discord.Color.dark_grey(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(invite.guild, embed)
+
+
+@bot.event
+async def on_guild_soundboard_sound_create(sound):
+    guild = getattr(sound, "guild", None)
+    if not guild or guild.id != cfg.MAIN_GUILD_ID:
+        return
+    embed = discord.Embed(
+        title="🔊 Dodano dźwięk do panelu dźwięków",
+        description=f"**Nazwa:** `{getattr(sound, 'name', sound)}` (`{getattr(sound, 'id', '')}`)",
+        color=discord.Color.green(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(guild, embed)
+
+
+@bot.event
+async def on_guild_soundboard_sound_delete(sound):
+    guild = getattr(sound, "guild", None)
+    if not guild or guild.id != cfg.MAIN_GUILD_ID:
+        return
+    embed = discord.Embed(
+        title="🔇 Usunięto dźwięk z panelu dźwięków",
+        description=f"**Nazwa:** `{getattr(sound, 'name', sound)}` (`{getattr(sound, 'id', '')}`)",
+        color=discord.Color.red(),
+        timestamp=now_pl(),
+    )
+    await send_general_log(guild, embed)
 
 
 @bot.event
@@ -1861,6 +2132,40 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
+    if is_main_guild and message.channel.id != cfg.CH_LOGS_GENERAL:
+        pings = _extract_pings(message)
+        if pings and cfg.LOG_PING_EVENTS:
+            ping_embed = discord.Embed(
+                title="📣 Ping / wzmianka",
+                description=(
+                    f"**Kto spingował:** {message.author.mention} (`{message.author.id}`)\n"
+                    f"**Kanał:** {message.channel.mention}\n"
+                    f"**Cel:** {', '.join(pings[:15])}\n"
+                    f"**Treść:**\n{message.content[:900] or '*brak*'}"
+                ),
+                color=discord.Color.gold(),
+                timestamp=now_pl(),
+            )
+            await send_general_log(message.guild, ping_embed, avatar_user=message.author)
+
+        if cfg.LOG_MESSAGE_CREATE and message.channel.id != cfg.CH_SUGGESTIONS:
+            now_m = time.monotonic()
+            if now_m - _msg_log_cooldown.get(message.author.id, 0.0) >= 1.5:
+                _msg_log_cooldown[message.author.id] = now_m
+                att_txt = ", ".join(a.filename for a in message.attachments) if message.attachments else ""
+                msg_embed = discord.Embed(
+                    title="💬 Wysłano wiadomość",
+                    description=(
+                        f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                        + (f"\n**Załączniki:** `{att_txt}`" if att_txt else "")
+                    ),
+                    color=discord.Color.light_grey(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, msg_embed, avatar_user=message.author)
+
     if message.channel.id == cfg.CH_SUGGESTIONS:
         await message.delete()
         embed = discord.Embed(
@@ -1900,10 +2205,13 @@ async def on_message(message: discord.Message):
 async def on_message_delete(message: discord.Message):
     if not message.guild or message.author.bot or message.guild.id != cfg.MAIN_GUILD_ID:
         return
+    entry = await _find_audit_entry(message.guild, discord.AuditLogAction.message_delete, message.author.id)
+    actor = entry.user if entry else None
     attachments_txt = ", ".join(att.filename for att in message.attachments) if message.attachments else ""
     desc = (
         f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
         f"**Kanał:** {message.channel.mention}\n"
+        f"**Usunął:** {actor.mention if actor else 'autor / nieznany'}\n"
         f"**Treść:**\n{message.content or '*brak*'}"
     )
     if attachments_txt:
@@ -1921,12 +2229,14 @@ async def on_message_delete(message: discord.Message):
 async def on_message_edit(before: discord.Message, after: discord.Message):
     if not after.guild or after.author.bot or before.content == after.content or after.guild.id != cfg.MAIN_GUILD_ID:
         return
+    pings_after = _extract_pings(after)
     embed = discord.Embed(
         title="✏️ Edytowano wiadomość",
         description=(
             f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
             f"**Kanał:** {after.channel.mention}\n"
-            f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
+            + (f"**Pingi po edycji:** {', '.join(pings_after[:10])}\n" if pings_after else "")
+            + f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
         ),
         color=discord.Color.yellow(),
         timestamp=now_pl(),
@@ -1942,6 +2252,7 @@ async def _run_sync_once():
         guild = bot.get_guild(cfg.MAIN_GUILD_ID)
         if not guild:
             return
+        await _poll_audit_stream(guild)
         now = now_pl()
         day_idx = now.day - 1
 
