@@ -10,7 +10,7 @@ def _env_int(name: str, default: int) -> int:
     return int(raw.strip()) if raw and raw.strip() else default
 
 
-CLIENT_ID = _env_int("CLIENT_ID", 1585999306421305347)
+CLIENT_ID = _env_int("CLIENT_ID", 1586134047099322501)
 MAIN_GUILD_ID = _env_int("MAIN_GUILD_ID", 1583117304697458823)
 MEDIA_GUILD_ID = _env_int("MEDIA_GUILD_ID", 1581458094205181964)
 
