@@ -16,16 +16,31 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+_sync_lock = asyncio.Lock()
+
+
+def connect_db():
+    return db.aiosqlite.connect(db.DB_PATH, timeout=30.0)
+
 
 def now_pl() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
 
 
-def build_asset_files(embed: discord.Embed, *, use_logo: bool = True, use_banner: bool = False) -> list[discord.File]:
+def build_asset_files(
+    embed: discord.Embed,
+    *,
+    use_logo: bool = True,
+    use_banner: bool = False,
+    avatar_user: discord.abc.User | None = None,
+) -> list[discord.File]:
     files: list[discord.File] = []
-    if use_logo and os.path.isfile(cfg.LOGO_FILE):
+    if avatar_user is not None:
+        embed.set_thumbnail(url=avatar_user.display_avatar.url)
+    elif use_logo and os.path.isfile(cfg.LOGO_FILE):
         files.append(discord.File(cfg.LOGO_FILE, filename="logo.jpg"))
         embed.set_thumbnail(url="attachment://logo.jpg")
+
     if use_banner and os.path.isfile(cfg.BANNER_FILE):
         files.append(discord.File(cfg.BANNER_FILE, filename="baner.jpg"))
         embed.set_image(url="attachment://baner.jpg")
@@ -101,9 +116,15 @@ def render_calendar_squares(cal: list[str], day_of_month: int) -> str:
 def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
     medals = ["🥇", "🥈", "🥉"]
     lines = []
-    for idx, (uid, pts) in enumerate(rows[:limit]):
+    trimmed = rows[:limit]
+    for idx, (uid, pts) in enumerate(trimmed):
         prefix = medals[idx] if idx < 3 else f"**{idx + 1}.**"
-        lines.append(f"{prefix} <@{uid}> — `{pts}` pkt")
+        tag = ""
+        if idx == 0:
+            tag = " — *Jesteś najlepszym administratorem*"
+        elif len(trimmed) > 1 and idx == len(trimmed) - 1:
+            tag = " — *Jesteś najgorszym — weź się do roboty!*"
+        lines.append(f"{prefix} <@{uid}> — `{pts}` pkt{tag}")
     embed = discord.Embed(
         title=f"🏆 TOP {limit} ADMINISTRACJI — COMBOHUB.PL",
         description="\n".join(lines) or "Brak danych",
@@ -111,6 +132,29 @@ def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
         timestamp=now_pl(),
     )
     embed.set_footer(text="Reset topki w każdą niedzielę o 00:00 | Cel: 100%")
+    return embed
+
+
+def build_ticket_embed(
+    author: discord.abc.User,
+    cat_name: str,
+    fields_summary: list[tuple[str, str]],
+    claimed_by: int | None = None,
+) -> discord.Embed:
+    status = f"Przejęty przez <@{claimed_by}> (tryb prywatny)" if claimed_by else "Oczekuje na przejęcie (widoczny dla Administracji)"
+    embed = discord.Embed(
+        title=f"🎫 Ticket — {cat_name}",
+        description=(
+            f"**Autor:** {author.mention} (`{author}`)\n"
+            f"**Status:** {status}\n"
+            f"**Data otwarcia:** `{now_pl().strftime('%d.%m.%Y %H:%M')}`"
+        ),
+        color=discord.Color.purple(),
+        timestamp=now_pl(),
+    )
+    for label, value in fields_summary:
+        embed.add_field(name=label, value=value[:1024], inline=False)
+    embed.set_footer(text="ComboHub.pl • Centrum Pomocy")
     return embed
 
 
@@ -138,26 +182,28 @@ class VerifyView(discord.ui.View):
         )
 
 
-# ---------------- TICKETY (DEDYKOWANE MODALE) ----------------
+# ---------------- TICKETY ----------------
 class BaseTicketModal(discord.ui.Modal):
     cat_key: str = "other"
     cat_name: str = "Inne"
 
     async def create_ticket(self, interaction: discord.Interaction, fields_summary: list[tuple[str, str]]):
         guild = interaction.guild
-        if not guild:
+        if not guild or not isinstance(interaction.user, discord.Member):
             return
+        await interaction.response.defer(ephemeral=True)
+
         _, _, cat_id = cfg.TICKET_CATEGORIES[self.cat_key]
         category = guild.get_channel(cat_id)
 
-        overwrites = {
+        overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
-            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_roles=True),
         }
-        ticket_star = guild.get_role(cfg.ROLE_TICKET_STAR)
-        if ticket_star:
-            overwrites[ticket_star] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        staff_role = guild.get_role(cfg.ROLE_STAFF_MAIN)
+        if staff_role:
+            overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
         channel = await guild.create_text_channel(
             name=f"ticket-{interaction.user.name[:12]}",
@@ -165,23 +211,18 @@ class BaseTicketModal(discord.ui.Modal):
             overwrites=overwrites,
         )
 
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             await conn.execute(
                 "INSERT OR REPLACE INTO tickets (channel_id, author_id, category_key, claimed_by, closed) VALUES (?, ?, ?, NULL, 0)",
                 (channel.id, interaction.user.id, self.cat_key),
             )
             await conn.commit()
 
-        lines = [f"**Autor:** {interaction.user.mention}"] + [f"**{k}:** {v}" for k, v in fields_summary]
-        embed = discord.Embed(
-            title=f"🎫 Ticket — {self.cat_name}",
-            description="\n".join(lines),
-            color=discord.Color.purple(),
-            timestamp=now_pl(),
-        )
-        files = build_asset_files(embed, use_logo=True, use_banner=False)
-        await channel.send(content=interaction.user.mention, embed=embed, files=files, view=TicketControlsView())
-        await interaction.response.send_message(f"✅ Utworzono ticket: {channel.mention}", ephemeral=True)
+        embed = build_ticket_embed(interaction.user, self.cat_name, fields_summary, claimed_by=None)
+        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=interaction.user)
+        mention_txt = f"{interaction.user.mention} {staff_role.mention}" if staff_role else interaction.user.mention
+        await channel.send(content=mention_txt, embed=embed, files=files, view=TicketControlsView())
+        await interaction.followup.send(f"✅ Utworzono ticket: {channel.mention}", ephemeral=True)
 
 
 class UnbanModal(BaseTicketModal, title="Niesłuszny ban"):
@@ -302,11 +343,11 @@ class TicketControlsView(discord.ui.View):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko administracja może przejąć ticket.", ephemeral=True)
             return
-        if not isinstance(interaction.channel, discord.TextChannel):
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
-            cur = await conn.execute("SELECT claimed_by, closed FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
+        async with connect_db() as conn:
+            cur = await conn.execute("SELECT claimed_by, closed, author_id, category_key FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
             row = await cur.fetchone()
             if not row or row[1]:
                 await interaction.response.send_message("❌ Ticket jest zamknięty.", ephemeral=True)
@@ -317,11 +358,39 @@ class TicketControlsView(discord.ui.View):
             await conn.execute("UPDATE tickets SET claimed_by = ? WHERE channel_id = ?", (interaction.user.id, interaction.channel.id))
             await conn.commit()
 
-        await interaction.channel.set_permissions(interaction.user, view_channel=True, send_messages=True, read_message_history=True)
+        _, author_id, cat_key, _ = row
+        author_member = interaction.guild.get_member(author_id)
+
+        overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+            interaction.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_roles=True),
+        }
+        if author_member:
+            overwrites[author_member] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        staff_role = interaction.guild.get_role(cfg.ROLE_STAFF_MAIN)
+        if staff_role:
+            overwrites[staff_role] = discord.PermissionOverwrite(view_channel=False)
+        ticket_star = interaction.guild.get_role(cfg.ROLE_TICKET_STAR)
+        if ticket_star:
+            overwrites[ticket_star] = discord.PermissionOverwrite(view_channel=False)
+
+        await interaction.channel.edit(overwrites=overwrites, reason=f"Ticket przejęty przez {interaction.user}")
+
         button.disabled = True
-        if interaction.message:
+        if interaction.message and interaction.message.embeds:
+            old_embed = interaction.message.embeds[0]
+            fields = [(f.name, f.value) for f in old_embed.fields]
+            cat_name = cfg.TICKET_CATEGORIES.get(cat_key, ("Inne", "", 0))[0]
+            new_embed = build_ticket_embed(author_member or interaction.user, cat_name, fields, claimed_by=interaction.user.id)
+            files = build_asset_files(new_embed, use_logo=False, use_banner=False, avatar_user=author_member or interaction.user)
+            await interaction.message.edit(embed=new_embed, attachments=files, view=self)
+        elif interaction.message:
             await interaction.message.edit(view=self)
-        await interaction.response.send_message(f"📌 Ticket przejęty przez {interaction.user.mention}.")
+
+        await interaction.response.send_message(
+            f"📌 Ticket przejęty przez {interaction.user.mention}. Dostęp ma teraz tylko autor ticketu oraz osoba przejmująca."
+        )
 
     @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -331,7 +400,7 @@ class TicketControlsView(discord.ui.View):
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             cur = await conn.execute("SELECT closed, author_id, category_key, claimed_by FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
             row = await cur.fetchone()
             if not row or row[0]:
@@ -366,6 +435,7 @@ class TicketControlsView(discord.ui.View):
         if isinstance(log_ch, discord.TextChannel):
             counts_txt = "\n".join(f"• {u}: {c}" for u, c in counts) or "Brak"
             transcript = "\n".join(f"[{t}] {u}: {c}" for u, c, t in msgs)[-3200:] or "Brak wiadomości"
+            author_obj = interaction.guild.get_member(author_id)
             embed = discord.Embed(
                 title=f"📁 Zamknięto ticket — {interaction.channel.name}",
                 description=(
@@ -379,7 +449,7 @@ class TicketControlsView(discord.ui.View):
                 color=discord.Color.red(),
                 timestamp=now_pl(),
             )
-            files = build_asset_files(embed, use_logo=True, use_banner=False)
+            files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=author_obj)
             await log_ch.send(embed=embed, files=files)
 
         await asyncio.sleep(5)
@@ -392,7 +462,7 @@ class TicketSelect(discord.ui.Select):
             discord.SelectOption(label=name, description=desc[:95], value=key)
             for key, (name, desc, _) in cfg.TICKET_CATEGORIES.items()
         ]
-        super().__init__(placeholder="❌ | Nie wybrałeś/aś żadnej kategorii.", options=options, custom_id="ticket_select")
+        super().__init__(placeholder="❌ | Wybierz kategorię ticketu...", options=options, custom_id="ticket_select")
 
     async def callback(self, interaction: discord.Interaction):
         key = self.values[0]
@@ -406,7 +476,7 @@ class TicketPanelView(discord.ui.View):
         self.add_item(TicketSelect())
 
 
-# ---------------- MEDIA PODANIA + EDYCJA ----------------
+# ---------------- MEDIA PODANIA (TYLKO EDYCJA / AWANS / DEGRAD / ZAMKNIJ) ----------------
 def build_media_embed(
     user: discord.abc.User,
     stage_name: str,
@@ -414,13 +484,11 @@ def build_media_embed(
     social_link: str,
     frequency: str,
     extra_info: str,
-    claimed_by: int | None,
 ) -> discord.Embed:
-    claimed_txt = f"<@{claimed_by}>" if claimed_by else "brak"
     return discord.Embed(
-        title=f"🎬 Podanie na rangę Media — {user}",
+        title=f"🎬 Podanie na rangę Media — {user.display_name}",
         description=(
-            f"**Etap:** `{stage_name}` | **Przejął:** {claimed_txt}\n\n"
+            f"**Etap:** `{stage_name}`\n\n"
             f"1️⃣ **Link do kanału:** {social_link}\n"
             f"2️⃣ **Średnie wyświetlenia / aktywność:** {frequency}\n"
             f"3️⃣ **Nick MC:** `{mc_nick}`\n"
@@ -439,29 +507,43 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = interaction.guild
-        if not guild:
+        if not guild or not isinstance(interaction.user, discord.Member):
             return
+        await interaction.response.defer(ephemeral=True)
+
         stage_name, cat_id, _ = cfg.MEDIA_STAGES[0]
         cat = guild.get_channel(cat_id)
+        safe_nick = "".join(c for c in self.mc_nick.value.lower() if c.isalnum() or c in "_-")[:18] or interaction.user.name[:12]
+
+        overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+            guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, manage_roles=True),
+        }
+        media_staff = guild.get_role(cfg.ROLE_MEDIA_STAFF)
+        if media_staff:
+            overwrites[media_staff] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+
         ch = await guild.create_text_channel(
-            name=f"media-{interaction.user.name[:12]}",
+            name=f"podanie-{safe_nick}",
             category=cat if isinstance(cat, discord.CategoryChannel) else None,
+            overwrites=overwrites,
         )
-        embed = build_media_embed(interaction.user, stage_name, self.mc_nick.value, self.social_link.value, self.frequency.value, self.about.value, None)
-        files = build_asset_files(embed, use_logo=True, use_banner=False)
+        embed = build_media_embed(interaction.user, stage_name, self.mc_nick.value, self.social_link.value, self.frequency.value, self.about.value)
+        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=interaction.user)
         msg = await ch.send(content=interaction.user.mention, embed=embed, files=files, view=MediaAppView())
 
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             await conn.execute(
                 """INSERT INTO media_applications
-                   (user_id, channel_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info)
-                   VALUES (?, ?, ?, 0, ?, ?, ?, ?)""",
+                   (user_id, channel_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info, status)
+                   VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'OPEN')""",
                 (interaction.user.id, ch.id, msg.id, self.mc_nick.value, self.social_link.value, self.frequency.value, self.about.value),
             )
             await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_OPEN', ?)", (interaction.user.name,))
             await conn.commit()
 
-        await interaction.response.send_message(f"✅ Złożono podanie: {ch.mention}", ephemeral=True)
+        await interaction.followup.send(f"✅ Złożono podanie: {ch.mention}", ephemeral=True)
 
 
 class MediaEditModal(discord.ui.Modal, title="Edytuj podanie Media"):
@@ -477,15 +559,15 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie Media"):
     async def on_submit(self, interaction: discord.Interaction):
         if not interaction.channel:
             return
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             cur = await conn.execute(
-                "SELECT user_id, stage_index, claimed_by FROM media_applications WHERE channel_id = ?",
+                "SELECT user_id, stage_index FROM media_applications WHERE channel_id = ?",
                 (interaction.channel.id,),
             )
             row = await cur.fetchone()
             if not row:
                 return
-            user_id, stage_idx, claimed_by = row
+            user_id, stage_idx = row
             await conn.execute(
                 """UPDATE media_applications
                    SET mc_nick = ?, social_link = ?, frequency = ?, extra_info = ?
@@ -495,16 +577,16 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie Media"):
             await conn.commit()
 
         applicant = interaction.guild.get_member(user_id) if interaction.guild else None
+        target_user = applicant or interaction.user
         embed = build_media_embed(
-            applicant or interaction.user,
+            target_user,
             cfg.MEDIA_STAGES[stage_idx][0],
             self.mc_nick.value,
             self.social_link.value,
             self.frequency.value,
             self.extra_info.value,
-            claimed_by,
         )
-        files = build_asset_files(embed, use_logo=True, use_banner=False)
+        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         if interaction.message:
             await interaction.message.edit(embed=embed, attachments=files, view=MediaAppView())
         await interaction.response.send_message("✅ Zaktualizowano podanie.", ephemeral=True)
@@ -517,34 +599,11 @@ class MediaAppView(discord.ui.View):
     def is_media_staff(self, member: discord.Member) -> bool:
         return any(r.id == cfg.ROLE_MEDIA_STAFF for r in member.roles)
 
-    @discord.ui.button(label="Przejmij", style=discord.ButtonStyle.primary, custom_id="media_claim")
-    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
-            await interaction.response.send_message("❌ Tylko Administracja Media może przejąć podanie.", ephemeral=True)
-            return
-        if not interaction.channel:
-            return
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
-            await conn.execute("UPDATE media_applications SET claimed_by = ? WHERE channel_id = ?", (interaction.user.id, interaction.channel.id))
-            cur = await conn.execute(
-                "SELECT user_id, stage_index, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
-                (interaction.channel.id,),
-            )
-            row = await cur.fetchone()
-            await conn.commit()
-        if row and interaction.guild and interaction.message:
-            uid, s_idx, nick, link, freq, info = row
-            member = interaction.guild.get_member(uid) or interaction.user
-            embed = build_media_embed(member, cfg.MEDIA_STAGES[s_idx][0], nick, link, freq, info, interaction.user.id)
-            files = build_asset_files(embed, use_logo=True, use_banner=False)
-            await interaction.message.edit(embed=embed, attachments=files)
-        await interaction.response.send_message(f"📌 Podanie przejęte przez {interaction.user.mention}.")
-
     @discord.ui.button(label="Edytuj", style=discord.ButtonStyle.secondary, custom_id="media_edit")
     async def edit_app(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not interaction.channel:
             return
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             cur = await conn.execute(
                 "SELECT user_id, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
                 (interaction.channel.id,),
@@ -566,15 +625,15 @@ class MediaAppView(discord.ui.View):
             return
         if not isinstance(interaction.channel, discord.TextChannel):
             return
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             cur = await conn.execute(
-                "SELECT user_id, stage_index, claimed_by, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
+                "SELECT user_id, stage_index, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
                 (interaction.channel.id,),
             )
             row = await cur.fetchone()
             if not row:
                 return
-            user_id, stage_idx, claimed_by, nick, link, freq, info = row
+            user_id, stage_idx, nick, link, freq, info = row
             new_idx = max(0, min(len(cfg.MEDIA_STAGES) - 1, stage_idx + delta))
             stage_name, cat_id, role_id = cfg.MEDIA_STAGES[new_idx]
 
@@ -594,29 +653,35 @@ class MediaAppView(discord.ui.View):
                 except discord.Forbidden:
                     role_warn = " (Uwaga: brak uprawnień do zmiany ról — sprawdź hierarchię rangi bota.)"
 
+            safe_nick = "".join(c for c in nick.lower() if c.isalnum() or c in "_-")[:18] or (member.name[:12] if member else "gracz")
+            new_name = f"podanie-{safe_nick}" if new_idx == 0 else f"{stage_name.lower().replace(' ', '-')}-{safe_nick}"
+
             cat = interaction.guild.get_channel(cat_id) if interaction.guild else None
-            if isinstance(cat, discord.CategoryChannel):
-                try:
-                    await interaction.channel.edit(category=cat)
-                except discord.Forbidden:
-                    pass
+            try:
+                if isinstance(cat, discord.CategoryChannel):
+                    await interaction.channel.edit(category=cat, name=new_name)
+                else:
+                    await interaction.channel.edit(name=new_name)
+            except discord.Forbidden:
+                pass
 
             await conn.execute("UPDATE media_applications SET stage_index = ? WHERE channel_id = ?", (new_idx, interaction.channel.id))
             ev = "PROMOTE" if delta > 0 else "DEMOTE"
             await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES (?, ?)", (ev, stage_name))
             await conn.commit()
 
-        embed = build_media_embed(member or interaction.user, stage_name, nick, link, freq, info, claimed_by)
-        files = build_asset_files(embed, use_logo=True, use_banner=False)
+        target_user = member or interaction.user
+        embed = build_media_embed(target_user, stage_name, nick, link, freq, info)
+        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         if interaction.message:
             await interaction.message.edit(embed=embed, attachments=files)
         await interaction.response.send_message(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}")
 
-    @discord.ui.button(label="Akceptuj / Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
+    @discord.ui.button(label="Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
     async def promote(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._shift_stage(interaction, 1)
 
-    @discord.ui.button(label="Odrzuć / Degrad", style=discord.ButtonStyle.secondary, custom_id="media_demote")
+    @discord.ui.button(label="Degrad", style=discord.ButtonStyle.secondary, custom_id="media_demote")
     async def demote(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._shift_stage(interaction, -1)
 
@@ -627,7 +692,7 @@ class MediaAppView(discord.ui.View):
             return
         if not isinstance(interaction.channel, discord.TextChannel):
             return
-        async with db.aiosqlite.connect(db.DB_PATH) as conn:
+        async with connect_db() as conn:
             await conn.execute("UPDATE media_applications SET status = 'CLOSED' WHERE channel_id = ?", (interaction.channel.id,))
             await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_CLOSE', ?)", (interaction.channel.name,))
             await conn.commit()
@@ -645,6 +710,72 @@ class MediaPanelView(discord.ui.View):
         await interaction.response.send_modal(MediaAppModal())
 
 
+# ---------------- MODALE DO /OGLOSZENIA I /ZMIANY ----------------
+class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"):
+    tytul = discord.ui.TextInput(label="Tytuł ogłoszenia", required=True, max_length=120)
+    tresc = discord.ui.TextInput(label="Treść główna", style=discord.TextStyle.paragraph, required=True, max_length=1500)
+    punkty = discord.ui.TextInput(label="Punkty (rozdzielone ;)", required=False, max_length=800)
+    podpunkty = discord.ui.TextInput(label="Podpunkty (rozdzielone ;)", required=False, max_length=800)
+    styl_kolor = discord.ui.TextInput(
+        label="kolor|czcionka|baner(tak/nie)",
+        default="purple|normal|tak",
+        required=False,
+        max_length=40,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
+        meta = [p.strip() for p in (self.styl_kolor.value or "").split("|")]
+        kolor = meta[0] if len(meta) > 0 and meta[0] else "purple"
+        czcionka = meta[1] if len(meta) > 1 and meta[1] else "normal"
+        baner = (meta[2].lower() in ("tak", "true", "1", "yes")) if len(meta) > 2 else True
+
+        parts = [style_text(self.tresc.value, czcionka)]
+        if self.punkty.value.strip():
+            pts = "\n".join(f"• {style_text(p.strip(), czcionka)}" for p in self.punkty.value.split(";") if p.strip())
+            parts.append(f"\n{pts}")
+        if self.podpunkty.value.strip():
+            sub = "\n".join(f"  ◦ {style_text(p.strip(), 'italic')}" for p in self.podpunkty.value.split(";") if p.strip())
+            parts.append(f"\n{sub}")
+
+        embed = discord.Embed(
+            title=style_text(self.tytul.value, "bold"),
+            description="\n".join(parts),
+            color=parse_color(kolor),
+            timestamp=now_pl(),
+        )
+        embed.set_footer(text="ComboHub.pl")
+        files = build_asset_files(embed, use_logo=True, use_banner=baner)
+        await interaction.channel.send(embed=embed, files=files)
+        await interaction.response.send_message("✅ Opublikowano ogłoszenie.", ephemeral=True)
+
+
+class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
+    lista = discord.ui.TextInput(
+        label="Lista zmian (każda w nowej linii)",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=2000,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        ch = (interaction.guild.get_channel(cfg.CH_CHANGES) if interaction.guild else None) or interaction.channel
+        if not isinstance(ch, discord.TextChannel):
+            return
+        formatted = "\n".join(f"• {line.strip()}" for line in self.lista.value.splitlines() if line.strip())
+        embed = discord.Embed(
+            title="🛠️ Zmiany na serwerze",
+            description=formatted or "Brak zmian",
+            color=discord.Color.purple(),
+            timestamp=now_pl(),
+        )
+        embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%y %H:%M')}")
+        files = build_asset_files(embed, use_logo=True, use_banner=False)
+        await ch.send(embed=embed, files=files)
+        await interaction.response.send_message("✅ Wysłano zmiany.", ephemeral=True)
+
+
 # ---------------- STATYSTYKI ADMINISTRACJI ----------------
 async def ensure_staff_stat_channel(member: discord.Member):
     guild = member.guild
@@ -659,7 +790,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
         if role:
             overwrites[role] = discord.PermissionOverwrite(view_channel=True, read_message_history=True)
 
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
+    async with connect_db() as conn:
         cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
         row = await cur.fetchone()
         ch = guild.get_channel(row[0]) if row and row[0] else None
@@ -678,7 +809,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
 
 
 async def remove_staff_stat_channel(member: discord.Member):
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
+    async with connect_db() as conn:
         cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
         row = await cur.fetchone()
         if row and row[0]:
@@ -720,7 +851,7 @@ async def on_ready():
     for gid in (cfg.MAIN_GUILD_ID, cfg.MEDIA_GUILD_ID):
         guild_obj = discord.Object(id=gid)
         if bot.get_guild(gid) is None:
-            print(f"[WARN] Bot nie jest na serwerze guild={gid} — dodaj go przez zaproszenie OAuth2.")
+            print(f"[WARN] Bot nie jest na serwerze guild={gid} — sprawdź ID i dodaj go przez OAuth2.")
             continue
         bot.tree.copy_global_to(guild=guild_obj)
         try:
@@ -742,7 +873,7 @@ async def on_ready():
 async def on_member_join(member: discord.Member):
     if member.guild.id != cfg.MAIN_GUILD_ID:
         return
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
+    async with connect_db() as conn:
         await conn.execute("INSERT OR IGNORE INTO guild_counters (guild_id, join_count) VALUES (?, 0)", (member.guild.id,))
         await conn.execute("UPDATE guild_counters SET join_count = join_count + 1 WHERE guild_id = ?", (member.guild.id,))
         cur = await conn.execute("SELECT join_count FROM guild_counters WHERE guild_id = ?", (member.guild.id,))
@@ -834,7 +965,7 @@ async def on_message(message: discord.Message):
             await msg.add_reaction("👎")
         return
 
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
+    async with connect_db() as conn:
         cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (message.channel.id,))
         t_row = await cur.fetchone()
         if t_row and not t_row[0]:
@@ -889,125 +1020,129 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
 # ---------------- PĘTLA CO 1 MINUTĘ + 00:00 ----------------
 @tasks.loop(minutes=1)
 async def sync_loop():
-    guild = bot.get_guild(cfg.MAIN_GUILD_ID)
-    if not guild:
+    if _sync_lock.locked():
         return
-    now = now_pl()
-    day_idx = now.day - 1
+    async with _sync_lock:
+        guild = bot.get_guild(cfg.MAIN_GUILD_ID)
+        if not guild:
+            return
+        now = now_pl()
+        day_idx = now.day - 1
 
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
-        cur = await conn.execute(
-            "SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats"
-        )
-        rows = await cur.fetchall()
-
-        ranked = sorted(rows, key=lambda r: r[6], reverse=True)
-        rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
-
-        for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json in rows:
-            member = guild.get_member(user_id)
-            if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
-                continue
-            ch = guild.get_channel(ch_id)
-            if not isinstance(ch, discord.TextChannel):
-                ch = await ensure_staff_stat_channel(member)
-
-            cal = json.loads(cal_json or "[]")
-            while len(cal) < 31:
-                cal.append("W")
-            cal[day_idx] = "G" if d_pct >= 100 else "O"
-
-            embed = discord.Embed(
-                title="👑 TWOJE STATYSTYKI 👑",
-                description=(
-                    f"**Ranga:** `{highest_staff_role_name(member)}`\n"
-                    f"Dzisiaj wysłałeś **{d_msgs}** wiadomości na ticketach\n"
-                    f"oraz zamknąłeś **{d_closed}** tickety!\n"
-                    f"Wyrobiłeś dzisiaj **{d_pct}%** normy!\n\n"
-                    f"🏆 Posiadasz: **{w_pts}** punktów\n"
-                    f"📊 Twoje miejsce w topce: **#{rank_map.get(user_id, '-')}**\n\n"
-                    f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
-                    f"{render_calendar_squares(cal, now.day)}"
-                ),
-                color=discord.Color.orange(),
-                timestamp=now,
+        async with connect_db() as conn:
+            cur = await conn.execute(
+                "SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats"
             )
-            embed.set_thumbnail(url=member.display_avatar.url)
-            embed.set_footer(text="ComboHub.pl")
+            rows = await cur.fetchall()
 
-            try:
-                if msg_id:
-                    msg = await ch.fetch_message(msg_id)
-                    await msg.edit(embed=embed)
-                else:
+            ranked = sorted(rows, key=lambda r: r[6], reverse=True)
+            rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
+
+            for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json in rows:
+                member = guild.get_member(user_id)
+                if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
+                    continue
+                ch = guild.get_channel(ch_id)
+                if not isinstance(ch, discord.TextChannel):
+                    ch = await ensure_staff_stat_channel(member)
+
+                cal = json.loads(cal_json or "[]")
+                while len(cal) < 31:
+                    cal.append("W")
+                cal[day_idx] = "G" if d_pct >= 100 else "O"
+
+                embed = discord.Embed(
+                    title="👑 TWOJE STATYSTYKI 👑",
+                    description=(
+                        f"**Nick:** `{member.display_name}`\n"
+                        f"**Ranga:** `{highest_staff_role_name(member)}`\n"
+                        f"Dzisiaj wysłałeś **{d_msgs}** wiadomości na ticketach\n"
+                        f"oraz zamknąłeś **{d_closed}** tickety!\n"
+                        f"Wyrobiłeś dzisiaj **{d_pct}%** normy!\n\n"
+                        f"🏆 Posiadasz: **{w_pts}** punktów\n"
+                        f"📊 Twoje miejsce w topce: **#{rank_map.get(user_id, '-')}**\n\n"
+                        f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
+                        f"{render_calendar_squares(cal, now.day)}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now,
+                )
+                embed.set_thumbnail(url=member.display_avatar.url)
+                embed.set_footer(text="ComboHub.pl")
+
+                try:
+                    if msg_id:
+                        msg = await ch.fetch_message(msg_id)
+                        await msg.edit(embed=embed)
+                    else:
+                        msg = await ch.send(embed=embed)
+                        await conn.execute(
+                            "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
+                            (msg.id, json.dumps(cal), user_id),
+                        )
+                except discord.NotFound:
                     msg = await ch.send(embed=embed)
                     await conn.execute(
                         "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
                         (msg.id, json.dumps(cal), user_id),
                     )
-            except discord.NotFound:
-                msg = await ch.send(embed=embed)
-                await conn.execute(
-                    "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
-                    (msg.id, json.dumps(cal), user_id),
-                )
 
-        t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
-        t_row = await t_cur.fetchone()
-        if t_row:
-            t_ch_id, t_msg_id, t_limit = t_row
-            t_ch = guild.get_channel(t_ch_id)
-            if isinstance(t_ch, discord.TextChannel):
-                top_rows = [(r[0], r[6]) for r in ranked]
-                t_embed = build_top_embed(top_rows, t_limit)
-                try:
-                    if t_msg_id:
-                        t_msg = await t_ch.fetch_message(t_msg_id)
-                        await t_msg.edit(embed=t_embed)
-                    else:
+            t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
+            t_row = await t_cur.fetchone()
+            if t_row:
+                t_ch_id, t_msg_id, t_limit = t_row
+                t_ch = guild.get_channel(t_ch_id)
+                if isinstance(t_ch, discord.TextChannel):
+                    top_rows = [(r[0], r[6]) for r in ranked]
+                    t_embed = build_top_embed(top_rows, t_limit)
+                    try:
+                        if t_msg_id:
+                            t_msg = await t_ch.fetch_message(t_msg_id)
+                            await t_msg.edit(embed=t_embed)
+                        else:
+                            files = build_asset_files(t_embed, use_logo=True, use_banner=False)
+                            t_msg = await t_ch.send(embed=t_embed, files=files)
+                            await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
+                    except discord.NotFound:
                         files = build_asset_files(t_embed, use_logo=True, use_banner=False)
                         t_msg = await t_ch.send(embed=t_embed, files=files)
                         await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
-                except discord.NotFound:
-                    files = build_asset_files(t_embed, use_logo=True, use_banner=False)
-                    t_msg = await t_ch.send(embed=t_embed, files=files)
-                    await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
 
-        if now.hour == 0 and now.minute == 0:
-            for user_id, _, _, _, _, d_pct, _, cal_json in rows:
-                cal = json.loads(cal_json or "[]")
-                while len(cal) < 31:
-                    cal.append("W")
-                cal[day_idx] = "G" if d_pct >= 100 else "R"
-                await conn.execute(
-                    "UPDATE staff_stats SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0, calendar_json = ? WHERE user_id = ?",
-                    (json.dumps(cal), user_id),
-                )
-
-            if now.weekday() == 6:
-                await conn.execute("UPDATE staff_stats SET weekly_points = 0")
-
-            media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
-            if media_guild:
-                ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG)
-                if isinstance(ch_mc, discord.TextChannel):
-                    c_cur = await conn.execute("SELECT event_type, COUNT(*) FROM media_changelog GROUP BY event_type")
-                    ev_counts = dict(await c_cur.fetchall())
-                    embed_mc = discord.Embed(
-                        title="📊 Podsumowanie dobowe — ComboHub.pl Medie",
-                        description=(
-                            f"├ Podania: utworzone `{ev_counts.get('APP_OPEN', 0)}` | zamknięte `{ev_counts.get('APP_CLOSE', 0)}`\n"
-                            f"├ Awanse (+): `{ev_counts.get('PROMOTE', 0)}`\n"
-                            f"└ Degradacje (-): `{ev_counts.get('DEMOTE', 0)}`"
-                        ),
-                        color=discord.Color.purple(),
-                        timestamp=now,
+            if now.hour == 0 and now.minute == 0:
+                for user_id, _, _, _, _, d_pct, _, cal_json in rows:
+                    cal = json.loads(cal_json or "[]")
+                    while len(cal) < 31:
+                        cal.append("W")
+                    cal[day_idx] = "G" if d_pct >= 100 else "R"
+                    await conn.execute(
+                        "UPDATE staff_stats SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0, calendar_json = ? WHERE user_id = ?",
+                        (json.dumps(cal), user_id),
                     )
-                    files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
-                    await ch_mc.send(embed=embed_mc, files=files_mc)
-                    await conn.execute("DELETE FROM media_changelog")
 
-        await conn.commit()
+                if now.weekday() == 6:
+                    await conn.execute("UPDATE staff_stats SET weekly_points = 0")
+
+                media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
+                if media_guild:
+                    ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG)
+                    if isinstance(ch_mc, discord.TextChannel):
+                        c_cur = await conn.execute("SELECT event_type, COUNT(*) FROM media_changelog GROUP BY event_type")
+                        ev_counts = dict(await c_cur.fetchall())
+                        embed_mc = discord.Embed(
+                            title="📊 Podsumowanie dobowe — ComboHub.pl Medie",
+                            description=(
+                                f"├ Podania: utworzone `{ev_counts.get('APP_OPEN', 0)}` | zamknięte `{ev_counts.get('APP_CLOSE', 0)}`\n"
+                                f"├ Awanse (+): `{ev_counts.get('PROMOTE', 0)}`\n"
+                                f"└ Degradacje (-): `{ev_counts.get('DEMOTE', 0)}`"
+                            ),
+                            color=discord.Color.purple(),
+                            timestamp=now,
+                        )
+                        files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
+                        await ch_mc.send(embed=embed_mc, files=files_mc)
+                        await conn.execute("DELETE FROM media_changelog")
+
+            await conn.commit()
 
 
 # ---------------- KOMENDY SLASH ----------------
@@ -1035,10 +1170,13 @@ async def panel(interaction: discord.Interaction, typ: str):
         await interaction.response.send_message("Wysłano panel weryfikacji.", ephemeral=True)
     elif t == "tickety":
         embed = discord.Embed(
-            title="TICKETY — CENTRUM POMOCY",
+            title="🎫 TICKETY — CENTRUM POMOCY COMBOHUB.PL",
             description=(
-                "Witaj! Aby skorzystać z pomocy administracji, kliknij menu poniżej i wybierz odpowiednią kategorię.\n\n"
-                "**Pamiętaj:** im dokładniej opiszesz problem, tym szybciej Ci pomożemy!"
+                "Wybierz kategorię z listy poniżej, aby otworzyć zgłoszenie.\n\n"
+                "• **Niesłuszny ban / Backup / Zgłoś gracza** — sprawy moderacyjne,\n"
+                "• **Rekrutacja** — 2 etap rekrutacji i pytania,\n"
+                "• **Hasło / Płatność / Błąd** — pomoc techniczna i sklep.\n\n"
+                "Po przejęciu ticketu przez administratora kanał przechodzi w tryb prywatny."
             ),
             color=discord.Color.purple(),
         )
@@ -1058,69 +1196,14 @@ async def panel(interaction: discord.Interaction, typ: str):
         await interaction.response.send_message("Użyj: `weryfikacja`, `tickety` lub `media`.", ephemeral=True)
 
 
-@bot.tree.command(name="ogloszenia", description="Publikuje rozbudowane ogłoszenie")
-@app_commands.describe(
-    tytul="Tytuł ogłoszenia",
-    tresc="Treść główna",
-    punkty="Punkty (rozdzielone średnikiem ;)",
-    podpunkty="Podpunkty (rozdzielone średnikiem ;)",
-    watek="Wątek / sekcja",
-    kolor="purple / gold / green / red / blue / orange / dark",
-    czcionka="normal / bold / italic / bold_italic / mono / quote",
-    baner="Czy dodać baner.jpg",
-)
-async def ogloszenia(
-    interaction: discord.Interaction,
-    tytul: str,
-    tresc: str,
-    punkty: str = "",
-    podpunkty: str = "",
-    watek: str = "",
-    kolor: str = "purple",
-    czcionka: str = "normal",
-    baner: bool = True,
-):
-    if not isinstance(interaction.channel, discord.TextChannel):
-        return
-    parts = [style_text(tresc, czcionka)]
-    if watek:
-        parts.append(f"\n**Wątek:** {style_text(watek, 'bold')}")
-    if punkty:
-        pts = "\n".join(f"• {style_text(p.strip(), czcionka)}" for p in punkty.split(";") if p.strip())
-        parts.append(f"\n{pts}")
-    if podpunkty:
-        sub = "\n".join(f"  ◦ {style_text(p.strip(), 'italic')}" for p in podpunkty.split(";") if p.strip())
-        parts.append(f"\n{sub}")
-
-    embed = discord.Embed(
-        title=style_text(tytul, "bold"),
-        description="\n".join(parts),
-        color=parse_color(kolor),
-        timestamp=now_pl(),
-    )
-    embed.set_footer(text="ComboHub.pl")
-    files = build_asset_files(embed, use_logo=True, use_banner=baner)
-    await interaction.channel.send(embed=embed, files=files)
-    await interaction.response.send_message("✅ Opublikowano ogłoszenie.", ephemeral=True)
+@bot.tree.command(name="ogloszenia", description="Otwiera okno HUD/GUI do tworzenia ogłoszenia")
+async def ogloszenia(interaction: discord.Interaction):
+    await interaction.response.send_modal(OgloszenieModal())
 
 
-@bot.tree.command(name="zmiany", description="Publikuje zmiany na serwerze")
-@app_commands.describe(lista_zmian="Wpisz zmiany (każda w nowej linii)")
-async def zmiany(interaction: discord.Interaction, lista_zmian: str):
-    ch = (interaction.guild.get_channel(cfg.CH_CHANGES) if interaction.guild else None) or interaction.channel
-    if not isinstance(ch, discord.TextChannel):
-        return
-    formatted = "\n".join(f"• {line.strip()}" for line in lista_zmian.splitlines() if line.strip())
-    embed = discord.Embed(
-        title="🛠️ Zmiany na serwerze",
-        description=formatted,
-        color=discord.Color.purple(),
-        timestamp=now_pl(),
-    )
-    embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%y %H:%M')}")
-    files = build_asset_files(embed, use_logo=True, use_banner=False)
-    await ch.send(embed=embed, files=files)
-    await interaction.response.send_message("✅ Wysłano zmiany.", ephemeral=True)
+@bot.tree.command(name="zmiany", description="Otwiera okno HUD/GUI do publikacji zmian")
+async def zmiany(interaction: discord.Interaction):
+    await interaction.response.send_modal(ZmianyModal())
 
 
 @bot.tree.command(name="topka", description="Tworzy i podpina auto-aktualizowaną topkę administracji")
@@ -1132,7 +1215,7 @@ async def topka(interaction: discord.Interaction, ile: int = 3):
     ch = interaction.guild.get_channel(cfg.CH_TOP_ADMIN) or interaction.channel
     if not isinstance(ch, discord.TextChannel):
         return
-    async with db.aiosqlite.connect(db.DB_PATH) as conn:
+    async with connect_db() as conn:
         cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC LIMIT ?", (ile,))
         rows = await cur.fetchall()
         embed = build_top_embed(rows, ile)
@@ -1152,6 +1235,69 @@ async def staty_sync(interaction: discord.Interaction):
         return
     count = await sync_all_staff_stat_channels(interaction.guild)
     await interaction.response.send_message(f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
+
+
+@bot.tree.command(name="staty_edytuj", description="Edytuje statystyki, normę i kalendarz wybranego administratora")
+@app_commands.describe(
+    admin="Administrator do edycji",
+    wiadomosci="Wysłane wiadomości dzisiaj",
+    zamkniete="Zamknięte tickety dzisiaj",
+    norma_pct="Wyrobiona norma w %",
+    punkty="Punkty tygodniowe",
+    dzien_stan="Opcjonalnie: dzien:stan (np. 25:G, 24:R) lub 31 znaków G/R/O/W",
+)
+async def staty_edytuj(
+    interaction: discord.Interaction,
+    admin: discord.Member,
+    wiadomosci: int | None = None,
+    zamkniete: int | None = None,
+    norma_pct: int | None = None,
+    punkty: int | None = None,
+    dzien_stan: str = "",
+):
+    if not isinstance(interaction.user, discord.Member) or not any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles):
+        await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
+        return
+
+    async with connect_db() as conn:
+        await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (admin.id,))
+        cur = await conn.execute(
+            "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
+            (admin.id,),
+        )
+        d_msgs, d_closed, d_pct, w_pts, cal_json = await cur.fetchone()
+
+        new_msgs = d_msgs if wiadomosci is None else max(0, wiadomosci)
+        new_closed = d_closed if zamkniete is None else max(0, zamkniete)
+        new_pct = d_pct if norma_pct is None else max(0, norma_pct)
+        new_pts = w_pts if punkty is None else max(0, punkty)
+
+        cal = json.loads(cal_json or "[]")
+        while len(cal) < 31:
+            cal.append("W")
+
+        raw_cal = dzien_stan.strip().upper()
+        if raw_cal:
+            if ":" in raw_cal:
+                d_part, s_part = [x.strip() for x in raw_cal.split(":", 1)]
+                if d_part.isdigit() and s_part in {"G", "R", "O", "W"}:
+                    day_i = max(0, min(30, int(d_part) - 1))
+                    cal[day_i] = s_part
+            elif len(raw_cal) == 31 and set(raw_cal) <= {"G", "R", "O", "W"}:
+                cal = list(raw_cal)
+
+        await conn.execute(
+            """UPDATE staff_stats
+               SET daily_msgs = ?, daily_closed = ?, daily_norm_pct = ?, weekly_points = ?, calendar_json = ?
+               WHERE user_id = ?""",
+            (new_msgs, new_closed, new_pct, new_pts, json.dumps(cal), admin.id),
+        )
+        await conn.commit()
+
+    await interaction.response.send_message(
+        f"✅ Zaktualizowano statystyki {admin.mention}: msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`.",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="wyniki", description="Wysyła wynik rekrutacji / II etapu")
