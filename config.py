@@ -58,14 +58,14 @@ CH_LOGS_TICKET = 1585247152291192853
 # Kategorie (serwer główny)
 CAT_ADMIN_STATS = 1583252768339271818
 TICKET_CATEGORIES = {
-    "unban": ("Niesłuszny ban", 1583228919316746271),
-    "report": ("Zgłoś gracza", 1583229693434273952),
-    "backup": ("Backup", 1583229749432684574),
-    "recruitment": ("Rekrutacja", 1585011415138435332),
-    "password": ("Problem z hasłem/logowaniem", 1583229826309820547),
-    "payment": ("Problem z płatnością", 1583229903774552246),
-    "bug": ("Pytanie/Błąd", 1583229933235216464),
-    "other": ("Inne", 1583229994254082079),
+    "unban": ("Niesłuszny ban", "Zostałeś niesłusznie zbanowany?", 1583228919316746271),
+    "report": ("Zgłoś gracza", "Pewien gracz wydaje ci się podejrzany?", 1583229693434273952),
+    "backup": ("Backup", "Chcesz otrzymać backup'a?", 1583229749432684574),
+    "recruitment": ("Rekrutacja", "Podanie / II etap / pytania o rekrutację", 1585011415138435332),
+    "password": ("Problem z hasłem / logowaniem", "Zgłoś problem związany z logowaniem", 1583229826309820547),
+    "payment": ("Problem z zakupem / płatnością", "Masz problem z płatnością lub zakupem?", 1583229903774552246),
+    "bug": ("Pytanie / Błąd", "Masz pytanie lub znalazłeś błąd na serwerze?", 1583229933235216464),
+    "other": ("Inne", "Inna sprawa wymagająca pomocy administracji", 1583229994254082079),
 }
 
 # Serwer Media
