@@ -8,14 +8,20 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_5 as cfg
+    import config_6 as cfg
 except ImportError:
-    import config as cfg
+    try:
+        import config_5 as cfg
+    except ImportError:
+        import config as cfg
 
 try:
-    import db_5 as db
+    import db_6 as db
 except ImportError:
-    import db
+    try:
+        import db_5 as db
+    except ImportError:
+        import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -160,6 +166,35 @@ def build_ticket_embed(
     return embed
 
 
+async def build_media_changelog_embed(conn, now: datetime.datetime) -> discord.Embed:
+    c_cur = await conn.execute("SELECT event_type, COUNT(*) FROM media_changelog GROUP BY event_type")
+    ev_counts = dict(await c_cur.fetchall())
+
+    media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
+    cnt_creator = cnt_main = cnt_mini = 0
+    if media_guild:
+        r_creator = media_guild.get_role(cfg.ROLE_MEDIA_CREATOR)
+        r_main = media_guild.get_role(cfg.ROLE_MEDIA_MAIN)
+        r_mini = media_guild.get_role(cfg.ROLE_MEDIA_MINI)
+        cnt_creator = len(r_creator.members) if r_creator else 0
+        cnt_main = len(r_main.members) if r_main else 0
+        cnt_mini = len(r_mini.members) if r_mini else 0
+
+    embed = discord.Embed(
+        title="📊 Podsumowanie dobowe — ComboHub.pl Medie",
+        description=(
+            f"├ Twórcy: `{cnt_creator}` • Media: `{cnt_main}` • Mini Media: `{cnt_mini}`\n"
+            f"├ Podania: utworzone `{ev_counts.get('APP_OPEN', 0)}` | zamknięte `{ev_counts.get('APP_CLOSE', 0)}`\n"
+            f"├ Awanse (+): `{ev_counts.get('PROMOTE', 0)}`\n"
+            f"└ Degradacje (-): `{ev_counts.get('DEMOTE', 0)}`"
+        ),
+        color=discord.Color.purple(),
+        timestamp=now,
+    )
+    embed.set_footer(text=f"Reset codziennie 00:00 • {now.strftime('%d.%m.%Y')}")
+    return embed
+
+
 # ---------------- WERYFIKACJA ----------------
 class VerifyView(discord.ui.View):
     def __init__(self):
@@ -179,7 +214,7 @@ class VerifyView(discord.ui.View):
                 except discord.Forbidden:
                     role_msg = " (Nie udało się nadać rangi — sprawdź hierarchię ról bota.)"
         await interaction.response.send_message(
-            f"✅ Zweryfikowano na rangę **Gracz**!{role_msg} Jeśli przejdziesz do 2 etapu rekrutacji — utwórz ticket w kategorii **Rekrutacja**.",
+            f"✅ Zweryfikowano na rangę **Gracz**!{role_msg}",
             ephemeral=True,
         )
 
@@ -508,7 +543,7 @@ async def _resolve_media_message(interaction: discord.Interaction, message_id: i
     if message_id and isinstance(interaction.channel, discord.TextChannel):
         try:
             return await interaction.channel.fetch_message(message_id)
-        except discord.NotFound:
+        except discord.HTTPException:
             return None
     return None
 
@@ -606,7 +641,10 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie"):
         files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         msg = await _resolve_media_message(interaction, self.message_id)
         if msg:
-            await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+            try:
+                await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+            except discord.HTTPException:
+                pass
         await interaction.followup.send("✅ Zaktualizowano podanie.", ephemeral=True)
 
 
@@ -696,7 +734,10 @@ class MediaAppView(discord.ui.View):
         files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         msg = await _resolve_media_message(interaction, msg_id)
         if msg:
-            await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+            try:
+                await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+            except discord.HTTPException:
+                pass
         await interaction.followup.send(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}")
 
     @discord.ui.button(label="Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
@@ -732,12 +773,12 @@ class MediaPanelView(discord.ui.View):
         await interaction.response.send_modal(MediaAppModal())
 
 
-# ---------------- MODALE DO /OGLOSZENIA I /ZMIANY ----------------
+# ---------------- MODALE DO /OGLOSZENIA, /ZMIANY I /STATY_EDYTUJ ----------------
 class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"):
     tytul = discord.ui.TextInput(label="Tytuł ogłoszenia", required=True, max_length=120)
     tresc = discord.ui.TextInput(label="Treść główna", style=discord.TextStyle.paragraph, required=True, max_length=1500)
-    punkty = discord.ui.TextInput(label="Punkty (rozdzielone ;)", required=False, max_length=800)
-    podpunkty = discord.ui.TextInput(label="Podpunkty (rozdzielone ;)", required=False, max_length=800)
+    punkty = discord.ui.TextInput(label="Punkty / wymagania (rozdzielone ;)", required=False, max_length=900)
+    podpunkty = discord.ui.TextInput(label="Zasady / uwagi (rozdzielone ;)", required=False, max_length=900)
     opcje = discord.ui.TextInput(
         label="kolor|czcionka|baner|ping(@everyone/brak)",
         default="purple|normal|tak|brak",
@@ -754,22 +795,22 @@ class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"
         baner = (meta[2].lower() in ("tak", "true", "1", "yes")) if len(meta) > 2 else True
         ping = meta[3] if len(meta) > 3 and meta[3].lower() not in ("brak", "none", "") else ""
 
-        parts = [style_text(self.tresc.value, czcionka)]
+        parts = [style_text(self.tresc.value.strip(), czcionka)]
         if self.punkty.value.strip():
-            pts = "\n".join(f"• {style_text(p.strip(), czcionka)}" for p in self.punkty.value.split(";") if p.strip())
-            parts.append(f"\n**Najważniejsze:**\n{pts}")
+            pts = "\n".join(f"→ {style_text(p.strip(), czcionka)}" for p in self.punkty.value.split(";") if p.strip())
+            parts.append(f"\n**Wymagania / punkty:**\n{pts}")
         if self.podpunkty.value.strip():
-            sub = "\n".join(f"  ◦ {style_text(p.strip(), 'italic')}" for p in self.podpunkty.value.split(";") if p.strip())
-            parts.append(f"\n**Szczegóły:**\n{sub}")
+            sub = "\n".join(f"• {style_text(p.strip(), czcionka)}" for p in self.podpunkty.value.split(";") if p.strip())
+            parts.append(f"\n**Ważne zasady:**\n{sub}")
 
         embed = discord.Embed(
-            title=style_text(self.tytul.value, "bold"),
+            title=self.tytul.value.strip(),
             description="\n".join(parts),
             color=parse_color(kolor),
             timestamp=now_pl(),
         )
         embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-        embed.set_footer(text="ComboHub.pl")
+        embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%Y %H:%M')}")
         files = build_asset_files(embed, use_logo=True, use_banner=baner)
         allowed = discord.AllowedMentions(everyone=True, roles=True, users=True)
         await interaction.channel.send(content=ping or None, embed=embed, files=files, allowed_mentions=allowed)
@@ -800,6 +841,97 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
         files = build_asset_files(embed, use_logo=True, use_banner=False)
         await ch.send(embed=embed, files=files)
         await interaction.response.send_message("✅ Wysłano zmiany.", ephemeral=True)
+
+
+class StatyEditModal(discord.ui.Modal):
+    def __init__(self, target: discord.Member, d_msgs: int, d_closed: int, d_pct: int, w_pts: int, cal_text: str):
+        super().__init__(title=f"Edycja statystyk — {target.display_name[:28]}")
+        self.target = target
+        self.tryb_msgs = discord.ui.TextInput(
+            label="tryb|wiadomosci|zamkniete (np. ustaw|35|2)",
+            default=f"ustaw|{d_msgs}|{d_closed}",
+            required=True,
+            max_length=40,
+        )
+        self.norma_pkt = discord.ui.TextInput(
+            label="norma_pct|punkty (np. 82|152)",
+            default=f"{d_pct}|{w_pts}",
+            required=True,
+            max_length=40,
+        )
+        self.kalendarz = discord.ui.TextInput(
+            label="Kalendarz: dzien:stan (np. 25:G) lub 31 znaków",
+            default=cal_text,
+            required=False,
+            max_length=35,
+        )
+        for item in (self.tryb_msgs, self.norma_pkt, self.kalendarz):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        parts_a = [p.strip() for p in self.tryb_msgs.value.split("|")]
+        mode = (parts_a[0] if len(parts_a) > 0 else "ustaw").lower()
+        is_add = mode in ("dodaj", "add", "+")
+
+        def _int_or_none(val: str) -> int | None:
+            val = val.strip()
+            if val == "" or val.lower() == "brak":
+                return None
+            return int(val)
+
+        try:
+            msgs_in = _int_or_none(parts_a[1]) if len(parts_a) > 1 else None
+            closed_in = _int_or_none(parts_a[2]) if len(parts_a) > 2 else None
+            parts_b = [p.strip() for p in self.norma_pkt.value.split("|")]
+            pct_in = _int_or_none(parts_b[0]) if len(parts_b) > 0 else None
+            pts_in = _int_or_none(parts_b[1]) if len(parts_b) > 1 else None
+        except ValueError:
+            await interaction.response.send_message("❌ Błędny format liczb w oknie edycji statystyk.", ephemeral=True)
+            return
+
+        async with connect_db() as conn:
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (self.target.id,))
+            cur = await conn.execute(
+                "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
+                (self.target.id,),
+            )
+            d_msgs, d_closed, d_pct, w_pts, cal_json = await cur.fetchone()
+
+            def _apply(curr: int, inp: int | None) -> int:
+                if inp is None:
+                    return curr
+                return max(0, curr + inp if is_add else inp)
+
+            new_msgs = _apply(d_msgs, msgs_in)
+            new_closed = _apply(d_closed, closed_in)
+            new_pct = _apply(d_pct, pct_in)
+            new_pts = _apply(w_pts, pts_in)
+
+            cal = json.loads(cal_json or "[]")
+            while len(cal) < 31:
+                cal.append("W")
+
+            raw_cal = (self.kalendarz.value or "").strip().upper()
+            if raw_cal:
+                if ":" in raw_cal:
+                    d_part, s_part = [x.strip() for x in raw_cal.split(":", 1)]
+                    if d_part.isdigit() and s_part in {"G", "R", "O", "W"}:
+                        cal[max(0, min(30, int(d_part) - 1))] = s_part
+                elif len(raw_cal) == 31 and set(raw_cal) <= {"G", "R", "O", "W"}:
+                    cal = list(raw_cal)
+
+            await conn.execute(
+                """UPDATE staff_stats
+                   SET daily_msgs = ?, daily_closed = ?, daily_norm_pct = ?, weekly_points = ?, calendar_json = ?
+                   WHERE user_id = ?""",
+                (new_msgs, new_closed, new_pct, new_pts, json.dumps(cal), self.target.id),
+            )
+            await conn.commit()
+
+        await interaction.response.send_message(
+            f"✅ Zapisano statystyki {self.target.mention} (`{mode}`): msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`.",
+            ephemeral=True,
+        )
 
 
 # ---------------- STATYSTYKI ADMINISTRACJI ----------------
@@ -897,6 +1029,16 @@ async def on_ready():
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    if member.guild.id == cfg.MEDIA_GUILD_ID:
+        role_id = getattr(cfg, "ROLE_MEDIA_PLAYER", 1583779858331340840)
+        role = member.guild.get_role(role_id)
+        if role:
+            try:
+                await member.add_roles(role, reason="Automatyczna ranga Gracz na Discord Media")
+            except discord.Forbidden:
+                pass
+        return
+
     if member.guild.id != cfg.MAIN_GUILD_ID:
         return
     async with connect_db() as conn:
@@ -1181,18 +1323,7 @@ async def sync_loop():
                 if media_guild:
                     ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG)
                     if isinstance(ch_mc, discord.TextChannel):
-                        c_cur = await conn.execute("SELECT event_type, COUNT(*) FROM media_changelog GROUP BY event_type")
-                        ev_counts = dict(await c_cur.fetchall())
-                        embed_mc = discord.Embed(
-                            title="📊 Podsumowanie dobowe — ComboHub.pl Medie",
-                            description=(
-                                f"├ Podania: utworzone `{ev_counts.get('APP_OPEN', 0)}` | zamknięte `{ev_counts.get('APP_CLOSE', 0)}`\n"
-                                f"├ Awanse (+): `{ev_counts.get('PROMOTE', 0)}`\n"
-                                f"└ Degradacje (-): `{ev_counts.get('DEMOTE', 0)}`"
-                            ),
-                            color=discord.Color.purple(),
-                            timestamp=now,
-                        )
+                        embed_mc = await build_media_changelog_embed(conn, now)
                         files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
                         await ch_mc.send(embed=embed_mc, files=files_mc)
                         await conn.execute("DELETE FROM media_changelog")
@@ -1214,8 +1345,7 @@ async def panel(interaction: discord.Interaction, typ: str):
                 "Kliknij przycisk poniżej, aby zweryfikować się na rangę **Gracz** i odblokować kanały serwera.\n\n"
                 "• dostęp do kanałów społecznościowych i ogłoszeń,\n"
                 "• możliwość otwierania ticketów oraz rekrutacji,\n"
-                "• udział w wydarzeniach i konkursach.\n\n"
-                "Aby przejść do **2 etapu rekrutacji**, utwórz ticket w kategorii **Rekrutacja**."
+                "• udział w wydarzeniach i konkursach."
             ),
             color=discord.Color.green(),
         )
@@ -1261,6 +1391,31 @@ async def zmiany(interaction: discord.Interaction):
     await interaction.response.send_modal(ZmianyModal())
 
 
+@bot.tree.command(name="media_changelog", description="Wysyła podsumowanie changelog Media na kanał")
+@app_commands.describe(wyczysc="Czy wyczyścić licznik po wysłaniu (domyślnie nie)")
+async def media_changelog(interaction: discord.Interaction, wyczysc: bool = False):
+    media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
+    ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG) if media_guild else None
+    if not isinstance(ch_mc, discord.TextChannel):
+        await interaction.response.send_message("❌ Nie znaleziono kanału `CH_MEDIA_CHANGELOG`.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    now = now_pl()
+    async with connect_db() as conn:
+        embed_mc = await build_media_changelog_embed(conn, now)
+        files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
+        await ch_mc.send(embed=embed_mc, files=files_mc)
+        if wyczysc:
+            await conn.execute("DELETE FROM media_changelog")
+            await conn.commit()
+
+    await interaction.followup.send(
+        f"✅ Wysłano changelog Media na {ch_mc.mention}" + (" (wyczyszczono licznik)." if wyczysc else "."),
+        ephemeral=True,
+    )
+
+
 @bot.tree.command(name="topka", description="Tworzy i podpina auto-aktualizowaną topkę administracji")
 @app_commands.describe(ile="Ile osób pokazać (np. 3, 5, 10)")
 async def topka(interaction: discord.Interaction, ile: int = 3):
@@ -1292,32 +1447,12 @@ async def staty_sync(interaction: discord.Interaction):
     await interaction.response.send_message(f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
 
 
-@bot.tree.command(name="staty_edytuj", description="Edytuje lub dopisuje statystyki, normę i kalendarz administratora")
-@app_commands.describe(
-    admin="Administrator do edycji",
-    tryb="ustaw (nadpisuje) lub dodaj (dopisuje do obecnych wartości)",
-    wiadomosci="Wysłane wiadomości",
-    zamkniete="Zamknięte tickety",
-    norma_pct="Norma w %",
-    punkty="Punkty tygodniowe",
-    dzien_stan="Opcjonalnie: dzien:stan (np. 25:G, 24:R) lub 31 znaków G/R/O/W",
-)
-async def staty_edytuj(
-    interaction: discord.Interaction,
-    admin: discord.Member,
-    tryb: str = "ustaw",
-    wiadomosci: int | None = None,
-    zamkniete: int | None = None,
-    norma_pct: int | None = None,
-    punkty: int | None = None,
-    dzien_stan: str = "",
-):
+@bot.tree.command(name="staty_edytuj", description="Otwiera okno pełnej edycji statystyk, normy i kalendarza administratora")
+@app_commands.describe(admin="Administrator do edycji")
+async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member):
     if not isinstance(interaction.user, discord.Member) or not any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles):
         await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
-
-    mode = (tryb or "ustaw").lower().strip()
-    is_add = mode in ("dodaj", "add", "+")
 
     async with connect_db() as conn:
         await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (admin.id,))
@@ -1326,43 +1461,12 @@ async def staty_edytuj(
             (admin.id,),
         )
         d_msgs, d_closed, d_pct, w_pts, cal_json = await cur.fetchone()
-
-        def apply_val(current: int, delta_or_val: int | None) -> int:
-            if delta_or_val is None:
-                return current
-            return max(0, current + delta_or_val if is_add else delta_or_val)
-
-        new_msgs = apply_val(d_msgs, wiadomosci)
-        new_closed = apply_val(d_closed, zamkniete)
-        new_pct = apply_val(d_pct, norma_pct)
-        new_pts = apply_val(w_pts, punkty)
-
-        cal = json.loads(cal_json or "[]")
-        while len(cal) < 31:
-            cal.append("W")
-
-        raw_cal = dzien_stan.strip().upper()
-        if raw_cal:
-            if ":" in raw_cal:
-                d_part, s_part = [x.strip() for x in raw_cal.split(":", 1)]
-                if d_part.isdigit() and s_part in {"G", "R", "O", "W"}:
-                    day_i = max(0, min(30, int(d_part) - 1))
-                    cal[day_i] = s_part
-            elif len(raw_cal) == 31 and set(raw_cal) <= {"G", "R", "O", "W"}:
-                cal = list(raw_cal)
-
-        await conn.execute(
-            """UPDATE staff_stats
-               SET daily_msgs = ?, daily_closed = ?, daily_norm_pct = ?, weekly_points = ?, calendar_json = ?
-               WHERE user_id = ?""",
-            (new_msgs, new_closed, new_pct, new_pts, json.dumps(cal), admin.id),
-        )
         await conn.commit()
 
-    await interaction.response.send_message(
-        f"✅ ({mode}) Zaktualizowano statystyki {admin.mention}: msg=`{new_msgs}`, zamknięte=`{new_closed}`, norma=`{new_pct}%`, pkt=`{new_pts}`.",
-        ephemeral=True,
-    )
+    cal = json.loads(cal_json or "[]")
+    day_idx = max(0, min(30, now_pl().day - 1))
+    cal_hint = f"{now_pl().day}:{cal[day_idx]}" if day_idx < len(cal) else f"{now_pl().day}:O"
+    await interaction.response.send_modal(StatyEditModal(admin, d_msgs, d_closed, d_pct, w_pts, cal_hint))
 
 
 @bot.tree.command(name="wyniki", description="Wysyła wynik rekrutacji / II etapu")
