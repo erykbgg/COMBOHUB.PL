@@ -80,9 +80,30 @@ MEDIA_STAGES = [
 ]
 
 BANNED_WORDS = [
-    "kurwa", "chuj", "pierdol", "jebac", "jebać", "spierdalaj", "cipa", "pizda",
+    "kurwa", "kurwie", "kurwo", "kurwy", "kurwą", "kurew", "kurewski", "kurwiszon",
+    "chuj", "chuja", "chuje", "chuju", "chujem", "chujowy", "chujnia",
+    "huja", "huje", "huju", "hujem",
+    "pierdol", "pierdole", "pierdoli", "pierdolę", "pierdolić", "pierdolić cię",
+    "spierdalaj", "spierdalać", "wypierdalaj", "wypierdalać", "odpierdol", "napierdalać",
+    "jebac", "jebać", "jebać cię", "jebany", "jebana", "jebane", "jebani", "jebią", "zjeb", "pojeb", "wyjeb",
+    "cwel", "cwele", "cwelu", "cwelów",
+    "nigger", "nigga", "niggaz", "czarnuch",
+    "cipa", "cipę", "cipka", "pizda", "pizdy", "pizdę", "suka", "suki", "szmata", "szmaty", "dziwka", "dziwki",
+    "pedal", "pedał", "pedały", "faggot",
 ]
-BANNED_DOMAINS = [".pl", ".com", ".net", ".gg", ".xyz", ".info", ".org", "http://", "https://"]
+
+BANNED_DOMAINS = [
+    "http://", "https://", "www.", "discord.gg/", "discord.com/invite/", "discordapp.com/invite/",
+    ".pl", ".com", ".net", ".org", ".gg", ".xyz", ".info", ".biz", ".io", ".co", ".me", ".tv",
+    ".cc", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".top", ".site", ".online", ".store", ".shop",
+    ".live", ".stream", ".gg", ".ly", ".gl", ".be", ".to", ".fm", ".am", ".eu", ".de", ".uk", ".us",
+    ".ru", ".cn", ".jp", ".kr", ".br", ".fr", ".es", ".it", ".nl", ".cz", ".sk", ".ua", ".ro",
+    "bit.ly", "tinyurl.com", "cutt.ly", "t.co", "goo.gl", "ow.ly", "is.gd", "buff.ly", "adf.ly",
+    "rebrand.ly", "shorturl.at", "rb.gy", "linktr.ee", "steamcommunity.com", "roblox.com",
+    "youtube.com", "youtu.be", "tiktok.com", "twitch.tv", "instagram.com", "facebook.com", "x.com",
+    "twitter.com", "kick.com", "medal.tv", "streamable.com", "imgur.com", "gyazo.com", "prnt.sc",
+    "mediafire.com", "mega.nz", "drive.google.com", "dropbox.com", "github.com",
+]
 
 MEDIA_REQUIREMENTS_TEXT = (
     "**@Twórca** — min. 2000 wyświetleń (TikTok/Shorts) lub min. 20 stałych widzów na streamach.\n"
