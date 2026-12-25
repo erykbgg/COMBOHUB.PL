@@ -2,26 +2,33 @@ import asyncio
 import datetime
 import json
 import os
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_8 as cfg
+    import config_9 as cfg
 except ImportError:
     try:
-        import config_7 as cfg
+        import config_8 as cfg
     except ImportError:
-        import config as cfg
+        try:
+            import config_7 as cfg
+        except ImportError:
+            import config as cfg
 
 try:
-    import db_8 as db
+    import db_9 as db
 except ImportError:
     try:
-        import db_7 as db
+        import db_8 as db
     except ImportError:
-        import db
+        try:
+            import db_7 as db
+        except ImportError:
+            import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -31,6 +38,16 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 _sync_lock = asyncio.Lock()
 _role_log_buffer: dict[tuple[int, int], dict] = {}
+_channel_rename_cooldown: dict[int, float] = {}
+_channel_action_lock: dict[int, asyncio.Lock] = {}
+
+
+def _get_channel_lock(channel_id: int) -> asyncio.Lock:
+    lock = _channel_action_lock.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _channel_action_lock[channel_id] = lock
+    return lock
 
 
 def connect_db():
@@ -549,7 +566,7 @@ def build_media_embed(
     frequency: str,
     extra_info: str,
 ) -> discord.Embed:
-    return discord.Embed(
+    embed = discord.Embed(
         title=f"🎬 Podanie na rangę — {user.display_name}",
         description=(
             f"**Etap:** `{stage_name}`\n\n"
@@ -561,6 +578,8 @@ def build_media_embed(
         color=discord.Color.purple(),
         timestamp=now_pl(),
     )
+    embed.set_thumbnail(url=user.display_avatar.url)
+    return embed
 
 
 async def _resolve_media_message(interaction: discord.Interaction, message_id: int | None) -> discord.Message | None:
@@ -605,8 +624,7 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę"):
             overwrites=overwrites,
         )
         embed = build_media_embed(interaction.user, stage_name, self.mc_nick.value, self.social_link.value, self.frequency.value, self.about.value)
-        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=interaction.user)
-        msg = await ch.send(content=interaction.user.mention, embed=embed, files=files, view=MediaAppView())
+        msg = await ch.send(content=interaction.user.mention, embed=embed, view=MediaAppView())
 
         async with connect_db() as conn:
             await conn.execute(
@@ -664,11 +682,10 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie"):
             self.frequency.value,
             self.extra_info.value,
         )
-        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         msg = await _resolve_media_message(interaction, self.message_id)
         if msg:
             try:
-                await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+                await msg.edit(embed=embed, view=MediaAppView())
             except discord.HTTPException:
                 pass
         await interaction.followup.send("✅ Zaktualizowano podanie.", ephemeral=True)
@@ -709,68 +726,84 @@ class MediaAppView(discord.ui.View):
             return
         await interaction.response.defer(ephemeral=False)
 
-        async with connect_db() as conn:
-            cur = await conn.execute(
-                "SELECT user_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
-                (interaction.channel.id,),
-            )
-            row = await cur.fetchone()
-            if not row:
-                await interaction.followup.send("❌ Nie znaleziono podania w bazie.")
-                return
-            user_id, msg_id, stage_idx, nick, link, freq, info = row
-            new_idx = max(0, min(len(cfg.MEDIA_STAGES) - 1, stage_idx + delta))
-            stage_name, cat_id, role_id = cfg.MEDIA_STAGES[new_idx]
+        lock = _get_channel_lock(interaction.channel.id)
+        async with lock:
+            async with connect_db() as conn:
+                cur = await conn.execute(
+                    "SELECT user_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
+                    (interaction.channel.id,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    await interaction.followup.send("❌ Nie znaleziono podania w bazie.")
+                    return
+                user_id, msg_id, stage_idx, nick, link, freq, info = row
+                new_idx = max(0, min(len(cfg.MEDIA_STAGES) - 1, stage_idx + delta))
+                stage_name, cat_id, role_id = cfg.MEDIA_STAGES[new_idx]
 
-            role_warn = ""
-            member = interaction.guild.get_member(user_id)
-            if member is None:
+                role_warn = ""
+                member = interaction.guild.get_member(user_id)
+                if member is None:
+                    try:
+                        member = await interaction.guild.fetch_member(user_id)
+                    except discord.HTTPException:
+                        member = None
+
+                if member:
+                    try:
+                        to_remove = [
+                            interaction.guild.get_role(r_id)
+                            for _, _, r_id in cfg.MEDIA_STAGES
+                            if r_id and r_id != role_id and interaction.guild.get_role(r_id) in member.roles
+                        ]
+                        if to_remove:
+                            await member.remove_roles(*[r for r in to_remove if r], reason="Zmiana etapu podania")
+                        if role_id:
+                            target_role = interaction.guild.get_role(role_id)
+                            if target_role and target_role not in member.roles:
+                                await member.add_roles(target_role, reason="Zmiana etapu podania")
+                    except discord.Forbidden:
+                        role_warn = " (Brak uprawnień do zmiany ról — przesuń rolę bota wyżej w ustawieniach serwera.)"
+
+                safe_nick = "".join(c for c in nick.lower() if c.isalnum() or c in "_-")[:18] or (member.name[:12] if member else "gracz")
+                new_name = f"podanie-{safe_nick}" if new_idx == 0 else f"{stage_name.lower().replace(' ', '-')}-{safe_nick}"
+
+                cat = interaction.guild.get_channel(cat_id)
+                ch_warn = ""
+                now_ts = time.monotonic()
+                cooldown_until = _channel_rename_cooldown.get(interaction.channel.id, 0.0)
+
                 try:
-                    member = await interaction.guild.fetch_member(user_id)
-                except discord.HTTPException:
-                    member = None
+                    if isinstance(cat, discord.CategoryChannel) and interaction.channel.category_id != cat.id:
+                        await interaction.channel.edit(category=cat, sync_permissions=False, reason="Zmiana kategorii podania")
+                    if (
+                        new_idx > 0
+                        and interaction.channel.name.startswith("podanie-")
+                        and interaction.channel.name != new_name
+                        and now_ts >= cooldown_until
+                    ):
+                        _channel_rename_cooldown[interaction.channel.id] = now_ts + 610.0
+                        await interaction.channel.edit(name=new_name, reason="Zmiana nazwy etapu podania")
+                except discord.HTTPException as exc:
+                    if exc.status == 429:
+                        _channel_rename_cooldown[interaction.channel.id] = now_ts + 610.0
+                        ch_warn = " (Discord rate-limit na kanał — odczekaj chwilę przed kolejną zmianą.)"
+                    elif exc.status == 403:
+                        ch_warn = " (Brak uprawnień do przenoszenia kanałów.)"
+                    else:
+                        ch_warn = f" (Błąd Discord API: {exc.status}.)"
 
-            if member:
-                try:
-                    to_remove = [
-                        interaction.guild.get_role(r_id)
-                        for _, _, r_id in cfg.MEDIA_STAGES
-                        if r_id and r_id != role_id and interaction.guild.get_role(r_id) in member.roles
-                    ]
-                    if to_remove:
-                        await member.remove_roles(*[r for r in to_remove if r], reason="Zmiana etapu podania")
-                    if role_id:
-                        target_role = interaction.guild.get_role(role_id)
-                        if target_role and target_role not in member.roles:
-                            await member.add_roles(target_role, reason="Zmiana etapu podania")
-                except discord.Forbidden:
-                    role_warn = " (Brak uprawnień do zmiany ról — przesuń rolę bota wyżej w ustawieniach serwera.)"
-
-            safe_nick = "".join(c for c in nick.lower() if c.isalnum() or c in "_-")[:18] or (member.name[:12] if member else "gracz")
-            new_name = f"podanie-{safe_nick}" if new_idx == 0 else f"{stage_name.lower().replace(' ', '-')}-{safe_nick}"
-
-            cat = interaction.guild.get_channel(cat_id)
-            ch_warn = ""
-            try:
-                if isinstance(cat, discord.CategoryChannel):
-                    await interaction.channel.edit(category=cat, name=new_name, sync_permissions=False)
-                else:
-                    await interaction.channel.edit(name=new_name)
-            except discord.Forbidden:
-                ch_warn = " (Brak uprawnień do przenoszenia kanałów.)"
-
-            await conn.execute("UPDATE media_applications SET stage_index = ? WHERE channel_id = ?", (new_idx, interaction.channel.id))
-            ev = "PROMOTE" if delta > 0 else "DEMOTE"
-            await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES (?, ?)", (ev, stage_name))
-            await conn.commit()
+                await conn.execute("UPDATE media_applications SET stage_index = ? WHERE channel_id = ?", (new_idx, interaction.channel.id))
+                ev = "PROMOTE" if delta > 0 else "DEMOTE"
+                await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES (?, ?)", (ev, stage_name))
+                await conn.commit()
 
         target_user = member or interaction.user
         embed = build_media_embed(target_user, stage_name, nick, link, freq, info)
-        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=target_user)
         msg = await _resolve_media_message(interaction, msg_id)
         if msg:
             try:
-                await msg.edit(embed=embed, attachments=files, view=MediaAppView())
+                await msg.edit(embed=embed, view=MediaAppView())
             except discord.HTTPException:
                 pass
         await interaction.followup.send(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}{ch_warn}")
