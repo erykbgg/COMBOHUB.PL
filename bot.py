@@ -183,7 +183,7 @@ def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> s
         day_num = i + 1
         state = cal[i] if i < len(cal) and cal[i] in mapping else ("W" if day_num > day_of_month else "R")
         squares.append(mapping[state])
-    rows = ["".join(squares[i:i + 8]) for i in range(0, total_days, 8)]
+    rows = ["".join(squares[i:i + 7]) for i in range(0, total_days, 7)]
     grid = "\n".join(rows)
     return f"📦 **Dzień: `{day_of_month}/{total_days}`**\n{grid}"
 
@@ -2368,7 +2368,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         prev_date = datetime.date.fromisoformat(last_reset)
                         if ym_key(prev_date) == cur_ym:
                             prev_idx = max(0, min(total_days - 1, prev_date.day - 1))
-                            cal[prev_idx] = "G" if d_pct >= 100 else "R"
+                            cal[prev_idx] = "G" if d_pct >= 100 else ("O" if d_pct > 0 else "R")
                     except ValueError:
                         pass
 
