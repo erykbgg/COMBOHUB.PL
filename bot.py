@@ -3,38 +3,18 @@ import datetime
 import json
 import os
 import time
+from zoneinfo import ZoneInfo
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-try:
-    import config_7 as cfg
-except ImportError:
-    try:
-        import config_5 as cfg
-    except ImportError:
-        try:
-            import config_13 as cfg
-        except ImportError:
-            try:
-                import config_12 as cfg
-            except ImportError:
-                import config as cfg
-
-try:
-    import db_6 as db
-except ImportError:
-    try:
-        import db_4 as db
-    except ImportError:
-        try:
-            import db_12 as db
-        except ImportError:
-            import db
+import config as cfg
+import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
+PL_TZ = ZoneInfo("Europe/Warsaw")
 
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents)
@@ -61,7 +41,7 @@ def connect_db():
 
 
 def now_pl() -> datetime.datetime:
-    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+    return datetime.datetime.now(PL_TZ)
 
 
 def _format_duration(td: datetime.timedelta) -> str:
@@ -168,15 +148,26 @@ def is_staff_exempt_from_automod(member: discord.abc.User) -> bool:
     return any(r.id == cfg.ROLE_STAFF_MAIN for r in member.roles)
 
 
+def _normalize_calendar(cal_json: str | None) -> list[str]:
+    try:
+        raw = json.loads(cal_json or "[]")
+    except Exception:
+        raw = []
+    cal = [c if c in {"G", "R", "O", "W"} else "W" for c in raw[:31]]
+    while len(cal) < 31:
+        cal.append("W")
+    return cal
+
+
 def render_calendar_squares(cal: list[str], day_of_month: int) -> str:
     mapping = {"G": "🟩", "R": "🟥", "O": "🟧", "W": "⬜"}
     squares = []
     for i in range(31):
         day_num = i + 1
         if day_num < day_of_month:
-            state = cal[i] if i < len(cal) else "R"
+            state = cal[i] if cal[i] in {"G", "R", "O"} else "R"
         elif day_num == day_of_month:
-            state = cal[i] if i < len(cal) else "O"
+            state = cal[i] if cal[i] in {"G", "R", "O"} else "O"
         else:
             state = "W"
         squares.append(mapping.get(state, "⬜"))
@@ -712,6 +703,7 @@ class TicketControlsView(discord.ui.View):
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
+        today_str = now_pl().strftime("%Y-%m-%d")
         async with connect_db() as conn:
             cur = await conn.execute("SELECT closed, author_id, category_key, claimed_by FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
             row = await cur.fetchone()
@@ -729,12 +721,19 @@ class TicketControlsView(discord.ui.View):
                 (interaction.channel.id,),
             )
             counts = await cur_cnt.fetchall()
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (interaction.user.id,))
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (interaction.user.id, today_str))
             await conn.execute(
-                "UPDATE staff_stats SET daily_closed = daily_closed + 1, daily_norm_pct = daily_norm_pct + ?, weekly_points = weekly_points + ? WHERE user_id = ?",
-                (cfg.RULES.close_norm_pct, cfg.RULES.close_points, interaction.user.id),
+                """UPDATE staff_stats
+                   SET daily_closed = daily_closed + 1,
+                       daily_norm_pct = daily_norm_pct + ?,
+                       weekly_points = weekly_points + ?,
+                       last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
+                   WHERE user_id = ?""",
+                (cfg.RULES.close_norm_pct, cfg.RULES.close_points, today_str, interaction.user.id),
             )
             await conn.commit()
+
+        await _sync_guild_stats_and_top(interaction.guild)
 
         for item in self.children:
             if isinstance(item, discord.ui.Button):
@@ -1164,18 +1163,20 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
 
 # ---------------- GUI EDYCJI STATYSTYK ----------------
 async def _fetch_staff_stat_row(user_id: int):
+    today_str = now_pl().strftime("%Y-%m-%d")
     async with connect_db() as conn:
-        await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (user_id,))
+        await conn.execute(
+            "INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)",
+            (user_id, today_str),
+        )
         cur = await conn.execute(
-            "SELECT channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats WHERE user_id = ?",
+            """SELECT channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, last_reset_date
+               FROM staff_stats WHERE user_id = ?""",
             (user_id,),
         )
         row = await cur.fetchone()
         await conn.commit()
-    ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json = row
-    cal = json.loads(cal_json or "[]")
-    while len(cal) < 31:
-        cal.append("W")
+    ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, last_reset = row
     return {
         "channel_id": ch_id,
         "message_id": msg_id,
@@ -1183,7 +1184,8 @@ async def _fetch_staff_stat_row(user_id: int):
         "daily_closed": d_closed,
         "daily_norm_pct": d_pct,
         "weekly_points": w_pts,
-        "calendar": cal[:31],
+        "calendar": _normalize_calendar(cal_json),
+        "last_reset_date": last_reset or today_str,
     }
 
 
@@ -1217,7 +1219,7 @@ def build_staty_gui_embed(guild: discord.Guild, target: discord.Member, data: di
         timestamp=now,
     )
     embed.set_thumbnail(url=target.display_avatar.url)
-    embed.set_footer(text="Wybierz parametr z listy lub użyj przycisków")
+    embed.set_footer(text="Każda zmiana automatycznie przelicza normę, punkty i topkę")
     return embed
 
 
@@ -1237,13 +1239,14 @@ class StatyFieldValueModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         raw = self.value_input.value.strip()
+        target_id = self.panel_view.target.id
+        today_str = now_pl().strftime("%Y-%m-%d")
+
         if self.field == "calendar":
             async with connect_db() as conn:
-                cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (self.panel_view.target.id,))
+                cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (target_id,))
                 row = await cur.fetchone()
-                cal = json.loads((row[0] if row else "[]") or "[]")
-                while len(cal) < 31:
-                    cal.append("W")
+                cal = _normalize_calendar(row[0] if row else "[]")
                 up = raw.upper()
                 if ":" in up:
                     d_s, st_s = [x.strip() for x in up.split(":", 1)]
@@ -1256,8 +1259,10 @@ class StatyFieldValueModal(discord.ui.Modal):
                 else:
                     await interaction.response.send_message("❌ Podaj `dzien:stan` lub 31 znaków G/R/O/W.", ephemeral=True)
                     return
-                await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), self.panel_view.target.id))
+                await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), target_id))
                 await conn.commit()
+            if interaction.guild:
+                await _sync_guild_stats_and_top(interaction.guild)
             await self.panel_view.refresh_panel(interaction)
             return
 
@@ -1268,22 +1273,44 @@ class StatyFieldValueModal(discord.ui.Modal):
             return
 
         async with connect_db() as conn:
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (target_id, today_str))
             if self.field == "rank":
-                await rebalance_staff_ranks(conn, self.panel_view.target.id, max(1, num))
+                await rebalance_staff_ranks(conn, target_id, max(1, num))
             else:
-                col_map = {
-                    "daily_msgs": "daily_msgs",
-                    "daily_closed": "daily_closed",
-                    "daily_norm_pct": "daily_norm_pct",
-                    "weekly_points": "weekly_points",
-                }
-                col = col_map[self.field]
-                cur = await conn.execute(f"SELECT {col} FROM staff_stats WHERE user_id = ?", (self.panel_view.target.id,))
-                curr = (await cur.fetchone())[0]
-                new_val = max(0, curr + num if self.mode == "add" else num)
-                await conn.execute(f"UPDATE staff_stats SET {col} = ? WHERE user_id = ?", (new_val, self.panel_view.target.id))
+                cur = await conn.execute(
+                    "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points FROM staff_stats WHERE user_id = ?",
+                    (target_id,),
+                )
+                d_msgs, d_closed, d_pct, w_pts = await cur.fetchone()
+
+                if self.field == "daily_msgs":
+                    new_msgs = max(0, d_msgs + num if self.mode == "add" else num)
+                    delta_msgs = new_msgs - d_msgs
+                    new_pct = max(0, d_pct + delta_msgs * cfg.RULES.msg_norm_pct)
+                    new_pts = max(0, w_pts + delta_msgs * cfg.RULES.msg_points)
+                    await conn.execute(
+                        "UPDATE staff_stats SET daily_msgs = ?, daily_norm_pct = ?, weekly_points = ? WHERE user_id = ?",
+                        (new_msgs, new_pct, new_pts, target_id),
+                    )
+                elif self.field == "daily_closed":
+                    new_closed = max(0, d_closed + num if self.mode == "add" else num)
+                    delta_closed = new_closed - d_closed
+                    new_pct = max(0, d_pct + delta_closed * cfg.RULES.close_norm_pct)
+                    new_pts = max(0, w_pts + delta_closed * cfg.RULES.close_points)
+                    await conn.execute(
+                        "UPDATE staff_stats SET daily_closed = ?, daily_norm_pct = ?, weekly_points = ? WHERE user_id = ?",
+                        (new_closed, new_pct, new_pts, target_id),
+                    )
+                elif self.field == "daily_norm_pct":
+                    new_pct = max(0, d_pct + num if self.mode == "add" else num)
+                    await conn.execute("UPDATE staff_stats SET daily_norm_pct = ? WHERE user_id = ?", (new_pct, target_id))
+                elif self.field == "weekly_points":
+                    new_pts = max(0, w_pts + num if self.mode == "add" else num)
+                    await conn.execute("UPDATE staff_stats SET weekly_points = ? WHERE user_id = ?", (new_pts, target_id))
             await conn.commit()
 
+        if interaction.guild:
+            await _sync_guild_stats_and_top(interaction.guild)
         await self.panel_view.refresh_panel(interaction)
 
 
@@ -1291,9 +1318,10 @@ class StatyActionSelect(discord.ui.Select):
     def __init__(self, panel_view: "StatyEditorView"):
         self.panel_view = panel_view
         options = [
-            discord.SelectOption(label="Ustaw wiadomości (dzisiaj)", value="set:daily_msgs", emoji="💬"),
-            discord.SelectOption(label="Dodaj wiadomości", value="add:daily_msgs", emoji="➕"),
-            discord.SelectOption(label="Ustaw zamknięte tickety", value="set:daily_closed", emoji="🎫"),
+            discord.SelectOption(label="Ustaw wiadomości (auto % i pkt)", value="set:daily_msgs", emoji="💬"),
+            discord.SelectOption(label="Dodaj wiadomości (auto % i pkt)", value="add:daily_msgs", emoji="➕"),
+            discord.SelectOption(label="Ustaw zamknięte tickety (auto % i pkt)", value="set:daily_closed", emoji="🎫"),
+            discord.SelectOption(label="Dodaj tickety (auto % i pkt)", value="add:daily_closed", emoji="🎟️"),
             discord.SelectOption(label="Ustaw normę %", value="set:daily_norm_pct", emoji="📈"),
             discord.SelectOption(label="Dodaj normę %", value="add:daily_norm_pct", emoji="📊"),
             discord.SelectOption(label="Ustaw punkty tygodniowe", value="set:weekly_points", emoji="🏆"),
@@ -1338,32 +1366,40 @@ class StatyEditorView(discord.ui.View):
         else:
             await interaction.response.edit_message(embed=embed, view=self)
 
-    async def _set_today_cal(self, interaction: discord.Interaction, state: str):
-        day_idx = max(0, min(30, now_pl().day - 1))
+    async def _set_day_cal(self, interaction: discord.Interaction, day_offset: int, state: str):
+        day_idx = max(0, min(30, (now_pl().day - 1) + day_offset))
         async with connect_db() as conn:
             cur = await conn.execute("SELECT calendar_json FROM staff_stats WHERE user_id = ?", (self.target.id,))
             row = await cur.fetchone()
-            cal = json.loads((row[0] if row else "[]") or "[]")
-            while len(cal) < 31:
-                cal.append("W")
+            cal = _normalize_calendar(row[0] if row else "[]")
             cal[day_idx] = state
             await conn.execute("UPDATE staff_stats SET calendar_json = ? WHERE user_id = ?", (json.dumps(cal), self.target.id))
             await conn.commit()
+        if interaction.guild:
+            await _sync_guild_stats_and_top(interaction.guild)
         await self.refresh_panel(interaction)
 
     @discord.ui.button(label="Dziś 🟩", style=discord.ButtonStyle.success, row=1)
     async def cal_g(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._set_today_cal(interaction, "G")
+        await self._set_day_cal(interaction, 0, "G")
 
     @discord.ui.button(label="Dziś 🟧", style=discord.ButtonStyle.secondary, row=1)
     async def cal_o(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._set_today_cal(interaction, "O")
+        await self._set_day_cal(interaction, 0, "O")
 
     @discord.ui.button(label="Dziś 🟥", style=discord.ButtonStyle.danger, row=1)
     async def cal_r(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._set_today_cal(interaction, "R")
+        await self._set_day_cal(interaction, 0, "R")
 
-    @discord.ui.button(label="Wyzeruj dzień", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Wczoraj 🟩", style=discord.ButtonStyle.success, row=2)
+    async def prev_g(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._set_day_cal(interaction, -1, "G")
+
+    @discord.ui.button(label="Wczoraj 🟥", style=discord.ButtonStyle.danger, row=2)
+    async def prev_r(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._set_day_cal(interaction, -1, "R")
+
+    @discord.ui.button(label="Wyzeruj dzień", style=discord.ButtonStyle.secondary, row=3)
     async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with connect_db() as conn:
             await conn.execute(
@@ -1371,16 +1407,20 @@ class StatyEditorView(discord.ui.View):
                 (self.target.id,),
             )
             await conn.commit()
+        if interaction.guild:
+            await _sync_guild_stats_and_top(interaction.guild)
         await self.refresh_panel(interaction)
 
-    @discord.ui.button(label="Wyzeruj pkt tyg.", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Wyzeruj pkt tyg.", style=discord.ButtonStyle.secondary, row=3)
     async def reset_week(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with connect_db() as conn:
             await conn.execute("UPDATE staff_stats SET weekly_points = 0 WHERE user_id = ?", (self.target.id,))
             await conn.commit()
+        if interaction.guild:
+            await _sync_guild_stats_and_top(interaction.guild)
         await self.refresh_panel(interaction)
 
-    @discord.ui.button(label="Sync topki i staty", style=discord.ButtonStyle.primary, row=2)
+    @discord.ui.button(label="Sync topki i staty", style=discord.ButtonStyle.primary, row=3)
     async def force_sync(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         await _run_sync_once()
@@ -1411,7 +1451,10 @@ async def ensure_staff_stat_channel(member: discord.Member):
                 category=cat if isinstance(cat, discord.CategoryChannel) else None,
                 overwrites=overwrites,
             )
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (member.id,))
+            await conn.execute(
+                "INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)",
+                (member.id, now_pl().strftime("%Y-%m-%d")),
+            )
             await conn.execute(
                 "UPDATE staff_stats SET channel_id = ? WHERE user_id = ?",
                 (ch.id, member.id),
@@ -1515,6 +1558,7 @@ async def on_ready():
     if main_guild:
         await sync_all_staff_stat_channels(main_guild)
         await _poll_audit_stream(main_guild)
+        await _run_sync_once()
 
     if not sync_loop.is_running():
         sync_loop.start()
@@ -1553,7 +1597,7 @@ async def on_member_join(member: discord.Member):
         embed.set_footer(text="ComboHub.pl")
         await ch.send(content=member.mention, embed=embed, files=files)
 
-    created_pl = member.created_at.astimezone(datetime.timezone(datetime.timedelta(hours=1)))
+    created_pl = member.created_at.astimezone(PL_TZ)
     account_age = _format_duration(datetime.datetime.now(datetime.timezone.utc) - member.created_at)
     join_embed = discord.Embed(
         title="📥 Nowy członek na serwerze",
@@ -1683,7 +1727,7 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         entry = await _find_audit_entry(after.guild, discord.AuditLogAction.member_update, after.id)
         actor = entry.user if entry else None
         if after.timed_out_until:
-            until_pl = after.timed_out_until.astimezone(datetime.timezone(datetime.timedelta(hours=1)))
+            until_pl = after.timed_out_until.astimezone(PL_TZ)
             dur_txt = _format_duration(after.timed_out_until - datetime.datetime.now(datetime.timezone.utc))
             embed = discord.Embed(
                 title="⏳ Przerwa / Auto-mute (timeout)",
@@ -2182,6 +2226,7 @@ async def on_message(message: discord.Message):
             await msg.add_reaction("👎")
         return
 
+    today_str = now_pl().strftime("%Y-%m-%d")
     async with connect_db() as conn:
         cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (message.channel.id,))
         t_row = await cur.fetchone()
@@ -2191,10 +2236,15 @@ async def on_message(message: discord.Message):
                 (message.channel.id, message.author.id, str(message.author), message.content, now_pl().strftime("%H:%M")),
             )
             if isinstance(message.author, discord.Member) and any(r.id in cfg.STAFF_TICKET_CLAIMERS for r in message.author.roles):
-                await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (message.author.id,))
+                await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (message.author.id, today_str))
                 await conn.execute(
-                    "UPDATE staff_stats SET daily_msgs = daily_msgs + 1, daily_norm_pct = daily_norm_pct + ?, weekly_points = weekly_points + ? WHERE user_id = ?",
-                    (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, message.author.id),
+                    """UPDATE staff_stats
+                       SET daily_msgs = daily_msgs + 1,
+                           daily_norm_pct = daily_norm_pct + ?,
+                           weekly_points = weekly_points + ?,
+                           last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
+                       WHERE user_id = ?""",
+                    (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, today_str, message.author.id),
                 )
             await conn.commit()
 
@@ -2244,7 +2294,153 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     await send_general_log(after.guild, embed, avatar_user=after.author)
 
 
-# ---------------- PĘTLA CO 1 MINUTĘ + 00:00 ----------------
+# ---------------- PĘTLA CO 1 MINUTĘ + 00:00 + AUTO-SYNC ----------------
+def _close_day_in_calendar(cal: list[str], day_idx: int, d_pct: int) -> None:
+    day_idx = max(0, min(30, day_idx))
+    cal[day_idx] = "G" if d_pct >= 100 else "R"
+
+
+async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: bool = True):
+    now = now_pl()
+    today_str = now.strftime("%Y-%m-%d")
+    day_idx = max(0, min(30, now.day - 1))
+
+    async with connect_db() as conn:
+        cur = await conn.execute(
+            """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, last_reset_date
+               FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
+        )
+        rows = list(await cur.fetchall())
+
+        if run_day_rollover:
+            for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, last_reset) in enumerate(rows):
+                cal = _normalize_calendar(cal_json)
+                if last_reset and last_reset != today_str:
+                    try:
+                        prev_date = datetime.date.fromisoformat(last_reset)
+                        prev_idx = prev_date.day - 1
+                    except ValueError:
+                        prev_idx = (day_idx - 1) % 31
+                    _close_day_in_calendar(cal, prev_idx, d_pct)
+                    cal_s = json.dumps(cal)
+                    await conn.execute(
+                        """UPDATE staff_stats
+                           SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0, calendar_json = ?, last_reset_date = ?
+                           WHERE user_id = ?""",
+                        (cal_s, today_str, user_id),
+                    )
+                    rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, today_str)
+                elif not last_reset:
+                    await conn.execute(
+                        "UPDATE staff_stats SET last_reset_date = ? WHERE user_id = ?",
+                        (today_str, user_id),
+                    )
+                    rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, today_str)
+
+            if now.hour == 0 and now.minute == 0 and now.weekday() == 6:
+                await conn.execute("UPDATE staff_stats SET weekly_points = 0")
+                rows = [
+                    (r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8])
+                    for r in rows
+                ]
+
+        ranked = sorted(rows, key=lambda r: (-r[6], r[0]))
+        rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
+        first_uid = ranked[0][0] if ranked else None
+        last_uid = ranked[-1][0] if len(ranked) > 1 else None
+
+        for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, _ in ranked:
+            member = guild.get_member(user_id)
+            if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
+                continue
+            ch = guild.get_channel(ch_id)
+            if not isinstance(ch, discord.TextChannel):
+                ch = await ensure_staff_stat_channel(member)
+
+            cal = _normalize_calendar(cal_json)
+            if d_pct >= 100:
+                cal[day_idx] = "G"
+            elif cal[day_idx] not in ("G", "R"):
+                cal[day_idx] = "O"
+            elif cal[day_idx] == "G" and d_pct < 100:
+                cal[day_idx] = "O"
+
+            rank_note = ""
+            if user_id == first_uid:
+                rank_note = "\n🏅 *Jesteś najlepszym administratorem*"
+            elif user_id == last_uid:
+                rank_note = "\n⚠️ *Jesteś najgorszym — weź się do roboty!*"
+
+            embed = discord.Embed(
+                title="👑 TWOJE STATYSTYKI 👑",
+                description=(
+                    f"**Nick:** `{member.display_name}`\n"
+                    f"**Ranga:** `{highest_staff_role_name(member)}`\n"
+                    f"Dzisiaj wysłałeś **{d_msgs}** wiadomości na ticketach\n"
+                    f"oraz zamknąłeś **{d_closed}** tickety!\n"
+                    f"Wyrobiłeś dzisiaj **{d_pct}%** normy!\n\n"
+                    f"🏆 Posiadasz: **{w_pts}** punktów\n"
+                    f"📊 Twoje miejsce w topce: **#{rank_map.get(user_id, '-')}**{rank_note}\n\n"
+                    f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
+                    f"{render_calendar_squares(cal, now.day)}"
+                ),
+                color=discord.Color.orange(),
+                timestamp=now,
+            )
+            embed.set_thumbnail(url=member.display_avatar.url)
+            embed.set_footer(text="ComboHub.pl")
+
+            try:
+                if msg_id:
+                    msg = await ch.fetch_message(msg_id)
+                    await msg.edit(embed=embed)
+                else:
+                    msg = await ch.send(embed=embed)
+                    await conn.execute(
+                        "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
+                        (msg.id, json.dumps(cal), user_id),
+                    )
+            except discord.NotFound:
+                msg = await ch.send(embed=embed)
+                await conn.execute(
+                    "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
+                    (msg.id, json.dumps(cal), user_id),
+                )
+
+        t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
+        t_row = await t_cur.fetchone()
+        if t_row:
+            t_ch_id, t_msg_id, t_limit = t_row
+            t_ch = guild.get_channel(t_ch_id)
+            if isinstance(t_ch, discord.TextChannel):
+                top_rows = [(r[0], r[6]) for r in ranked]
+                t_embed = build_top_embed(top_rows, t_limit)
+                try:
+                    if t_msg_id:
+                        t_msg = await t_ch.fetch_message(t_msg_id)
+                        await t_msg.edit(embed=t_embed)
+                    else:
+                        files = build_asset_files(t_embed, use_logo=True, use_banner=False)
+                        t_msg = await t_ch.send(embed=t_embed, files=files)
+                        await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
+                except discord.NotFound:
+                    files = build_asset_files(t_embed, use_logo=True, use_banner=False)
+                    t_msg = await t_ch.send(embed=t_embed, files=files)
+                    await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
+
+        if run_day_rollover and now.hour == 0 and now.minute == 0:
+            media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
+            if media_guild:
+                ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG)
+                if isinstance(ch_mc, discord.TextChannel):
+                    embed_mc = await build_media_changelog_embed(conn, now)
+                    files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
+                    await ch_mc.send(embed=embed_mc, files=files_mc)
+                    await conn.execute("DELETE FROM media_changelog")
+
+        await conn.commit()
+
+
 async def _run_sync_once():
     if _sync_lock.locked():
         return
@@ -2253,120 +2449,7 @@ async def _run_sync_once():
         if not guild:
             return
         await _poll_audit_stream(guild)
-        now = now_pl()
-        day_idx = now.day - 1
-
-        async with connect_db() as conn:
-            cur = await conn.execute(
-                "SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"
-            )
-            rows = await cur.fetchall()
-
-            ranked = rows
-            rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
-            first_uid = ranked[0][0] if ranked else None
-            last_uid = ranked[-1][0] if len(ranked) > 1 else None
-
-            for user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json in rows:
-                member = guild.get_member(user_id)
-                if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
-                    continue
-                ch = guild.get_channel(ch_id)
-                if not isinstance(ch, discord.TextChannel):
-                    ch = await ensure_staff_stat_channel(member)
-
-                cal = json.loads(cal_json or "[]")
-                while len(cal) < 31:
-                    cal.append("W")
-                cal[day_idx] = "G" if d_pct >= 100 else "O"
-
-                rank_note = ""
-                if user_id == first_uid:
-                    rank_note = "\n🏅 *Jesteś najlepszym administratorem*"
-                elif user_id == last_uid:
-                    rank_note = "\n⚠️ *Jesteś najgorszym — weź się do roboty!*"
-
-                embed = discord.Embed(
-                    title="👑 TWOJE STATYSTYKI 👑",
-                    description=(
-                        f"**Nick:** `{member.display_name}`\n"
-                        f"**Ranga:** `{highest_staff_role_name(member)}`\n"
-                        f"Dzisiaj wysłałeś **{d_msgs}** wiadomości na ticketach\n"
-                        f"oraz zamknąłeś **{d_closed}** tickety!\n"
-                        f"Wyrobiłeś dzisiaj **{d_pct}%** normy!\n\n"
-                        f"🏆 Posiadasz: **{w_pts}** punktów\n"
-                        f"📊 Twoje miejsce w topce: **#{rank_map.get(user_id, '-')}**{rank_note}\n\n"
-                        f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
-                        f"{render_calendar_squares(cal, now.day)}"
-                    ),
-                    color=discord.Color.orange(),
-                    timestamp=now,
-                )
-                embed.set_thumbnail(url=member.display_avatar.url)
-                embed.set_footer(text="ComboHub.pl")
-
-                try:
-                    if msg_id:
-                        msg = await ch.fetch_message(msg_id)
-                        await msg.edit(embed=embed)
-                    else:
-                        msg = await ch.send(embed=embed)
-                        await conn.execute(
-                            "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
-                            (msg.id, json.dumps(cal), user_id),
-                        )
-                except discord.NotFound:
-                    msg = await ch.send(embed=embed)
-                    await conn.execute(
-                        "UPDATE staff_stats SET message_id = ?, calendar_json = ? WHERE user_id = ?",
-                        (msg.id, json.dumps(cal), user_id),
-                    )
-
-            t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
-            t_row = await t_cur.fetchone()
-            if t_row:
-                t_ch_id, t_msg_id, t_limit = t_row
-                t_ch = guild.get_channel(t_ch_id)
-                if isinstance(t_ch, discord.TextChannel):
-                    top_rows = [(r[0], r[6]) for r in ranked]
-                    t_embed = build_top_embed(top_rows, t_limit)
-                    try:
-                        if t_msg_id:
-                            t_msg = await t_ch.fetch_message(t_msg_id)
-                            await t_msg.edit(embed=t_embed)
-                        else:
-                            files = build_asset_files(t_embed, use_logo=True, use_banner=False)
-                            t_msg = await t_ch.send(embed=t_embed, files=files)
-                            await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
-                    except discord.NotFound:
-                        files = build_asset_files(t_embed, use_logo=True, use_banner=False)
-                        t_msg = await t_ch.send(embed=t_embed, files=files)
-                        await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
-
-            if now.hour == 0 and now.minute == 0:
-                for user_id, _, _, _, _, d_pct, _, cal_json in rows:
-                    cal = json.loads(cal_json or "[]")
-                    while len(cal) < 31:
-                        cal.append("W")
-                    cal[day_idx] = "G" if d_pct >= 100 else "R"
-                    await conn.execute(
-                        "UPDATE staff_stats SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0, calendar_json = ? WHERE user_id = ?",
-                        (json.dumps(cal), user_id),
-                    )
-
-                if now.weekday() == 6:
-                    await conn.execute("UPDATE staff_stats SET weekly_points = 0")
-
-                media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
-                if media_guild:
-                    ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG)
-                    if isinstance(ch_mc, discord.TextChannel):
-                        embed_mc = await build_media_changelog_embed(conn, now)
-                        files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
-                        await ch_mc.send(embed=embed_mc, files=files_mc)
-                        await conn.execute("DELETE FROM media_changelog")
-
-            await conn.commit()
+        await _sync_guild_stats_and_top(guild, run_day_rollover=True)
 
 
 @tasks.loop(minutes=1)
@@ -2379,7 +2462,10 @@ async def sync_loop():
 @app_commands.describe(typ="weryfikacja, tickety lub media")
 async def panel(interaction: discord.Interaction, typ: str):
     if not isinstance(interaction.channel, discord.TextChannel):
+        await interaction.response.send_message("To nie jest kanał tekstowy.", ephemeral=True)
         return
+
+    await interaction.response.defer(ephemeral=True)
     t = typ.lower().strip()
     if t == "weryfikacja":
         embed = discord.Embed(
@@ -2395,7 +2481,7 @@ async def panel(interaction: discord.Interaction, typ: str):
         embed.set_footer(text="ComboHub.pl")
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=VerifyView())
-        await interaction.response.send_message("Wysłano panel weryfikacji.", ephemeral=True)
+        await interaction.followup.send("Wysłano panel weryfikacji.", ephemeral=True)
     elif t == "tickety":
         cat_lines = []
         for key in cfg.TICKET_CATEGORIES:
@@ -2412,7 +2498,7 @@ async def panel(interaction: discord.Interaction, typ: str):
         )
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=TicketPanelView())
-        await interaction.response.send_message("Wysłano panel ticketów.", ephemeral=True)
+        await interaction.followup.send("Wysłano panel ticketów.", ephemeral=True)
     elif t == "media":
         embed = discord.Embed(
             title="🎬 Złóż podanie na rangę medialną — ComboHub.pl",
@@ -2421,9 +2507,9 @@ async def panel(interaction: discord.Interaction, typ: str):
         )
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=MediaPanelView())
-        await interaction.response.send_message("Wysłano panel rekrutacji.", ephemeral=True)
+        await interaction.followup.send("Wysłano panel rekrutacji.", ephemeral=True)
     else:
-        await interaction.response.send_message("Użyj: `weryfikacja`, `tickety` lub `media`.", ephemeral=True)
+        await interaction.followup.send("Użyj: `weryfikacja`, `tickety` lub `media`.", ephemeral=True)
 
 
 @bot.tree.command(name="ogloszenia", description="Otwiera okno HUD/GUI do tworzenia ogłoszenia")
@@ -2489,6 +2575,7 @@ async def staty_sync(interaction: discord.Interaction):
     if not interaction.guild:
         return
     count = await sync_all_staff_stat_channels(interaction.guild)
+    await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
     await interaction.response.send_message(f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
 
 
@@ -2501,11 +2588,13 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
         await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
 
+    today_str = now_pl().strftime("%Y-%m-%d")
     if miejsce is not None:
         async with connect_db() as conn:
-            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id) VALUES (?)", (admin.id,))
+            await conn.execute("INSERT OR IGNORE INTO staff_stats (user_id, last_reset_date) VALUES (?, ?)", (admin.id, today_str))
             await rebalance_staff_ranks(conn, admin.id, max(1, miejsce))
             await conn.commit()
+        await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
 
     data = await _fetch_staff_stat_row(admin.id)
     rank, total = await _get_staff_rank(admin.id)
