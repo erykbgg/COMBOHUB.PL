@@ -9,23 +9,29 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 try:
-    import config_5 as cfg
+    import config_7 as cfg
 except ImportError:
     try:
-        import config_13 as cfg
+        import config_5 as cfg
     except ImportError:
         try:
-            import config_12 as cfg
+            import config_13 as cfg
         except ImportError:
-            import config as cfg
+            try:
+                import config_12 as cfg
+            except ImportError:
+                import config as cfg
 
 try:
-    import db_4 as db
+    import db_6 as db
 except ImportError:
     try:
-        import db_12 as db
+        import db_4 as db
     except ImportError:
-        import db
+        try:
+            import db_12 as db
+        except ImportError:
+            import db
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -53,6 +59,16 @@ def connect_db():
 
 def now_pl() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+
+
+def _ticket_cat_meta(cat_key: str) -> tuple[str, str, str, int]:
+    meta = cfg.TICKET_CATEGORIES.get(cat_key)
+    if not meta:
+        return ("Inne", "Inna sprawa wymagająca pomocy administratora", "💬", 0)
+    if len(meta) == 4:
+        return meta
+    name, desc, cat_id = meta
+    return (name, desc, "🎫", cat_id)
 
 
 def build_asset_files(
@@ -169,6 +185,7 @@ def build_ticket_embed(
     cat_name: str,
     fields_summary: list[tuple[str, str]],
     claimed_by: int | None = None,
+    cat_emoji: str = "🎫",
 ) -> discord.Embed:
     status = (
         f"Przejęty przez <@{claimed_by}> (widzi autor, przejmujący oraz <@&{cfg.ROLE_TICKET_STAR}>)"
@@ -176,7 +193,7 @@ def build_ticket_embed(
         else "Oczekuje na przejęcie (widoczny dla Administracji)"
     )
     embed = discord.Embed(
-        title=f"🎫 Ticket — {cat_name}",
+        title=f"{cat_emoji} Ticket — {cat_name}",
         description=(
             f"**Autor:** {author.mention} (`{author}`)\n"
             f"**Status:** {status}\n"
@@ -302,10 +319,14 @@ def _summarize_overwrites(
         elif b_ow is not None and a_ow is None:
             changes.append(f"• Usunięto uprawnienia dla {target_label}")
         else:
+            b_allow, b_deny = b_ow.pair()
+            a_allow, a_deny = a_ow.pair()
             diffs = []
-            for perm_name, (b_val, a_val) in zip(b_ow.pair(), a_ow.pair()):
-                if b_val != a_val:
-                    diffs.append(f"{perm_name}: {b_val} → {a_val}")
+            for perm_name, _ in b_ow:
+                b_state = "allow" if getattr(b_allow, perm_name, False) else ("deny" if getattr(b_deny, perm_name, False) else "neutral")
+                a_state = "allow" if getattr(a_allow, perm_name, False) else ("deny" if getattr(a_deny, perm_name, False) else "neutral")
+                if b_state != a_state:
+                    diffs.append(f"{perm_name}: {b_state} → {a_state}")
             if diffs:
                 changes.append(f"• {target_label}: " + ", ".join(diffs[:6]))
     return changes[:8]
@@ -339,6 +360,7 @@ class VerifyView(discord.ui.View):
 class BaseTicketModal(discord.ui.Modal):
     cat_key: str = "other"
     cat_name: str = "Inne"
+    cat_emoji: str = "💬"
 
     async def create_ticket(self, interaction: discord.Interaction, fields_summary: list[tuple[str, str]]):
         guild = interaction.guild
@@ -346,7 +368,7 @@ class BaseTicketModal(discord.ui.Modal):
             return
         await interaction.response.defer(ephemeral=True)
 
-        _, _, cat_id = cfg.TICKET_CATEGORIES[self.cat_key]
+        cat_name, _, cat_emoji, cat_id = _ticket_cat_meta(self.cat_key)
         category = guild.get_channel(cat_id)
 
         overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
@@ -371,7 +393,7 @@ class BaseTicketModal(discord.ui.Modal):
             )
             await conn.commit()
 
-        embed = build_ticket_embed(interaction.user, self.cat_name, fields_summary, claimed_by=None)
+        embed = build_ticket_embed(interaction.user, cat_name, fields_summary, claimed_by=None, cat_emoji=cat_emoji)
         files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=interaction.user)
         mention_txt = f"{interaction.user.mention} {staff_role.mention}" if staff_role else interaction.user.mention
         await channel.send(content=mention_txt, embed=embed, files=files, view=TicketControlsView())
@@ -379,7 +401,7 @@ class BaseTicketModal(discord.ui.Modal):
         log_embed = discord.Embed(
             title=f"🆕 Otwarto ticket — {channel.name}",
             description=(
-                f"**Kategoria:** `{self.cat_name}` (`{self.cat_key}`)\n"
+                f"**Kategoria:** {cat_emoji} `{cat_name}` (`{self.cat_key}`)\n"
                 f"**Autor:** {interaction.user.mention} (`{interaction.user.id}`)\n"
                 f"**Kanał:** {channel.mention}"
             ),
@@ -391,7 +413,7 @@ class BaseTicketModal(discord.ui.Modal):
 
 
 class UnbanModal(BaseTicketModal, title="Niesłuszny ban"):
-    cat_key, cat_name = "unban", "Niesłuszny ban"
+    cat_key, cat_name, cat_emoji = "unban", "Niesłuszny ban", "⚖️"
     nick = discord.ui.TextInput(label="Nazwa gracza", required=True, max_length=32)
     reason = discord.ui.TextInput(label="Wyjaśnij sytuację", style=discord.TextStyle.paragraph, required=True, max_length=1000)
 
@@ -400,7 +422,7 @@ class UnbanModal(BaseTicketModal, title="Niesłuszny ban"):
 
 
 class ReportPlayerModal(BaseTicketModal, title="Zgłoś gracza"):
-    cat_key, cat_name = "report", "Zgłoś gracza"
+    cat_key, cat_name, cat_emoji = "report", "Zgłoś gracza", "🚨"
     reporter_nick = discord.ui.TextInput(label="Twój nick (osoba zgłaszająca)", required=True, max_length=32)
     target_nick = discord.ui.TextInput(label="Nick osoby, którą zgłaszasz", required=True, max_length=32)
     situation = discord.ui.TextInput(label="Opisz sytuację", style=discord.TextStyle.paragraph, required=True, max_length=1000)
@@ -416,7 +438,7 @@ class ReportPlayerModal(BaseTicketModal, title="Zgłoś gracza"):
 
 
 class BackupModal(BaseTicketModal, title="Backup"):
-    cat_key, cat_name = "backup", "Backup"
+    cat_key, cat_name, cat_emoji = "backup", "Backup", "📦"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     recording = discord.ui.TextInput(label="Czy posiadasz nagranie?", required=True, max_length=300)
     situation = discord.ui.TextInput(label="Opisz sytuację", style=discord.TextStyle.paragraph, required=True, max_length=1000)
@@ -430,7 +452,7 @@ class BackupModal(BaseTicketModal, title="Backup"):
 
 
 class RecruitmentModal(BaseTicketModal, title="Rekrutacja"):
-    cat_key, cat_name = "recruitment", "Rekrutacja"
+    cat_key, cat_name, cat_emoji = "recruitment", "Rekrutacja", "📋"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     details = discord.ui.TextInput(label="Opisz sprawę", style=discord.TextStyle.paragraph, required=True, max_length=1000)
 
@@ -439,7 +461,7 @@ class RecruitmentModal(BaseTicketModal, title="Rekrutacja"):
 
 
 class PasswordModal(BaseTicketModal, title="Problem z hasłem / logowaniem"):
-    cat_key, cat_name = "password", "Problem z hasłem / logowaniem"
+    cat_key, cat_name, cat_emoji = "password", "Problem z hasłem / logowaniem", "🔑"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     premium = discord.ui.TextInput(label="Czy posiadasz konto premium Minecraft?", required=True, max_length=100)
     details = discord.ui.TextInput(label="Opisz problem", style=discord.TextStyle.paragraph, required=True, max_length=1000)
@@ -453,7 +475,7 @@ class PasswordModal(BaseTicketModal, title="Problem z hasłem / logowaniem"):
 
 
 class PaymentModal(BaseTicketModal, title="Problem z zakupem / płatnością"):
-    cat_key, cat_name = "payment", "Problem z zakupem / płatnością"
+    cat_key, cat_name, cat_emoji = "payment", "Problem z zakupem / płatnością", "💳"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     details = discord.ui.TextInput(label="Opisz problem z płatnością", style=discord.TextStyle.paragraph, required=True, max_length=1000)
 
@@ -462,7 +484,7 @@ class PaymentModal(BaseTicketModal, title="Problem z zakupem / płatnością"):
 
 
 class BugModal(BaseTicketModal, title="Pytanie / Błąd"):
-    cat_key, cat_name = "bug", "Pytanie / Błąd"
+    cat_key, cat_name, cat_emoji = "bug", "Pytanie / Błąd", "🐛"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     details = discord.ui.TextInput(label="Zadaj pytanie lub opisz błąd", style=discord.TextStyle.paragraph, required=True, max_length=1000)
     proof = discord.ui.TextInput(label="Czy masz dowód, że błąd występuje?", required=True, max_length=300)
@@ -476,7 +498,7 @@ class BugModal(BaseTicketModal, title="Pytanie / Błąd"):
 
 
 class OtherTicketModal(BaseTicketModal, title="Inne"):
-    cat_key, cat_name = "other", "Inne"
+    cat_key, cat_name, cat_emoji = "other", "Inne", "💬"
     nick = discord.ui.TextInput(label="Twój nick w Minecraft", required=True, max_length=32)
     details = discord.ui.TextInput(label="Opisz sprawę", style=discord.TextStyle.paragraph, required=True, max_length=1000)
 
@@ -523,7 +545,7 @@ class TicketControlsView(discord.ui.View):
             await conn.execute("UPDATE tickets SET claimed_by = ? WHERE channel_id = ?", (interaction.user.id, interaction.channel.id))
             await conn.commit()
 
-        _, author_id, cat_key, _ = row
+        _, _, author_id, cat_key = row
         author_member = interaction.guild.get_member(author_id)
 
         overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
@@ -543,11 +565,11 @@ class TicketControlsView(discord.ui.View):
         await interaction.channel.edit(overwrites=overwrites, reason=f"Ticket przejęty przez {interaction.user}")
 
         button.disabled = True
+        cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
         if interaction.message and interaction.message.embeds:
             old_embed = interaction.message.embeds[0]
             fields = [(f.name, f.value) for f in old_embed.fields]
-            cat_name = cfg.TICKET_CATEGORIES.get(cat_key, ("Inne", "", 0))[0]
-            new_embed = build_ticket_embed(author_member or interaction.user, cat_name, fields, claimed_by=interaction.user.id)
+            new_embed = build_ticket_embed(author_member or interaction.user, cat_name, fields, claimed_by=interaction.user.id, cat_emoji=cat_emoji)
             files = build_asset_files(new_embed, use_logo=False, use_banner=False, avatar_user=author_member or interaction.user)
             await interaction.message.edit(embed=new_embed, attachments=files, view=self)
         elif interaction.message:
@@ -561,7 +583,7 @@ class TicketControlsView(discord.ui.View):
         claim_log = discord.Embed(
             title=f"📌 Przejęto ticket — {interaction.channel.name}",
             description=(
-                f"**Kategoria:** `{cat_key}`\n"
+                f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
                 f"**Autor:** <@{author_id}> (`{author_id}`)\n"
                 f"**Przejął:** {interaction.user.mention} (`{interaction.user.id}`)\n"
                 f"**Dostęp:** autor, przejmujący{f', {ticket_star.mention}' if ticket_star else ''}"
@@ -610,13 +632,14 @@ class TicketControlsView(discord.ui.View):
             await interaction.message.edit(view=self)
         await interaction.response.send_message("🔒 Ticket zamknie się za 5 sekund...")
 
+        cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
         counts_txt = "\n".join(f"• {u}: {c}" for u, c in counts) or "Brak"
         transcript = "\n".join(f"[{t}] {u}: {c}" for u, c, t in msgs)[-3200:] or "Brak wiadomości"
         author_obj = interaction.guild.get_member(author_id)
         embed = discord.Embed(
             title=f"📁 Zamknięto ticket — {interaction.channel.name}",
             description=(
-                f"**Kategoria:** `{cat_key}`\n"
+                f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
                 f"**Autor:** <@{author_id}> (`{author_id}`)\n"
                 f"**Przejął:** {f'<@{claimed_by}>' if claimed_by else 'brak'}\n"
                 f"**Zamknął:** {interaction.user.mention} (`{interaction.user.id}`)\n\n"
@@ -635,11 +658,17 @@ class TicketControlsView(discord.ui.View):
 
 class TicketSelect(discord.ui.Select):
     def __init__(self):
-        options = [
-            discord.SelectOption(label=name, description=desc[:95], value=key)
-            for key, (name, desc, _) in cfg.TICKET_CATEGORIES.items()
-        ]
-        super().__init__(placeholder="❌ | Wybierz kategorię ticketu...", options=options, custom_id="ticket_select")
+        options = []
+        for key, meta in cfg.TICKET_CATEGORIES.items():
+            if len(meta) == 4:
+                name, desc, emoji, _ = meta
+            else:
+                name, desc, _ = meta
+                emoji = "🎫"
+            options.append(
+                discord.SelectOption(label=name, description=desc[:95], emoji=emoji, value=key)
+            )
+        super().__init__(placeholder="🎫 | Wybierz kategorię ticketu...", options=options, custom_id="ticket_select")
 
     async def callback(self, interaction: discord.Interaction):
         key = self.values[0]
@@ -1247,7 +1276,7 @@ class StatyEditorView(discord.ui.View):
         await self.refresh_panel(interaction)
 
 
-# ---------------- STATYSTYKI ADMINISTRACJI ----------------
+# ---------------- STATYSTYSTYKI ADMINISTRACJI ----------------
 async def ensure_staff_stat_channel(member: discord.Member):
     guild = member.guild
     cat = guild.get_channel(cfg.CAT_ADMIN_STATS)
@@ -1895,7 +1924,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     embed = discord.Embed(
         title="✏️ Edytowano wiadomość",
         description=(
-            f"**Autor:** {after.author.mention} (`{after.id}`)\n"
+            f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
             f"**Kanał:** {after.channel.mention}\n"
             f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
         ),
@@ -2057,19 +2086,16 @@ async def panel(interaction: discord.Interaction, typ: str):
         await interaction.channel.send(embed=embed, files=files, view=VerifyView())
         await interaction.response.send_message("Wysłano panel weryfikacji.", ephemeral=True)
     elif t == "tickety":
+        cat_lines = []
+        for key in cfg.TICKET_CATEGORIES:
+            name, desc, emoji, _ = _ticket_cat_meta(key)
+            cat_lines.append(f"{emoji} **{name}** — {desc}")
         embed = discord.Embed(
             title="🎫 TICKETY — CENTRUM POMOCY COMBOHUB.PL",
             description=(
                 "Wybierz kategorię z listy poniżej, aby otworzyć zgłoszenie.\n\n"
-                "• **Niesłuszny ban** — Zostałeś niesłusznie zbanowany?\n"
-                "• **Zgłoś gracza** — Pewien gracz wydaje ci się podejrzany?\n"
-                "• **Backup** — Chcesz otrzymać backup'a?\n"
-                "• **Rekrutacja** — 2 etap rekrutacji / Pytania / Podanie\n"
-                "• **Problem z hasłem / logowaniem** — Zgłoś problem związany z logowaniem\n"
-                "• **Problem z zakupem / płatnością** — Masz problem z płatnością lub zakupem?\n"
-                "• **Pytanie / Błąd** — Masz pytanie lub znalazłeś błąd na serwerze?\n"
-                "• **Inne** — Inna sprawa wymagająca pomocy administratora\n\n"
-                "Po przejęciu ticketu przez administratora kanał przechodzi w tryb prywatny."
+                + "\n".join(cat_lines)
+                + "\n\nPo przejęciu ticketu przez administratora kanał przechodzi w tryb prywatny."
             ),
             color=discord.Color.purple(),
         )
