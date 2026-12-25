@@ -127,8 +127,11 @@ class VerifyView(discord.ui.View):
         if cfg.ROLE_PLAYER:
             role = interaction.guild.get_role(cfg.ROLE_PLAYER)
             if role:
-                await interaction.user.add_roles(role, reason="Weryfikacja na serwerze")
-                role_msg = f" Otrzymałeś rangę {role.mention}."
+                try:
+                    await interaction.user.add_roles(role, reason="Weryfikacja na serwerze")
+                    role_msg = f" Otrzymałeś rangę {role.mention}."
+                except discord.Forbidden:
+                    role_msg = " (Nie udało się nadać rangi — sprawdź hierarchię ról bota.)"
         await interaction.response.send_message(
             f"✅ Zweryfikowano na rangę **Gracz**!{role_msg} Jeśli przejdziesz do 2 etapu rekrutacji — utwórz ticket w kategorii **Rekrutacja**.",
             ephemeral=True,
@@ -299,6 +302,8 @@ class TicketControlsView(discord.ui.View):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko administracja może przejąć ticket.", ephemeral=True)
             return
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
 
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             cur = await conn.execute("SELECT claimed_by, closed FROM tickets WHERE channel_id = ?", (interaction.channel.id,))
@@ -314,13 +319,16 @@ class TicketControlsView(discord.ui.View):
 
         await interaction.channel.set_permissions(interaction.user, view_channel=True, send_messages=True, read_message_history=True)
         button.disabled = True
-        await interaction.message.edit(view=self)
+        if interaction.message:
+            await interaction.message.edit(view=self)
         await interaction.response.send_message(f"📌 Ticket przejęty przez {interaction.user.mention}.")
 
     @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
+            return
+        if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
@@ -348,8 +356,10 @@ class TicketControlsView(discord.ui.View):
             await conn.commit()
 
         for item in self.children:
-            item.disabled = True
-        await interaction.message.edit(view=self)
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        if interaction.message:
+            await interaction.message.edit(view=self)
         await interaction.response.send_message("🔒 Ticket zamknie się za 5 sekund...")
 
         log_ch = interaction.guild.get_channel(cfg.CH_LOGS_TICKET)
@@ -465,6 +475,8 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie Media"):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.channel:
+            return
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             cur = await conn.execute(
                 "SELECT user_id, stage_index, claimed_by FROM media_applications WHERE channel_id = ?",
@@ -493,7 +505,8 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie Media"):
             claimed_by,
         )
         files = build_asset_files(embed, use_logo=True, use_banner=False)
-        await interaction.message.edit(embed=embed, attachments=files, view=MediaAppView())
+        if interaction.message:
+            await interaction.message.edit(embed=embed, attachments=files, view=MediaAppView())
         await interaction.response.send_message("✅ Zaktualizowano podanie.", ephemeral=True)
 
 
@@ -509,6 +522,8 @@ class MediaAppView(discord.ui.View):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko Administracja Media może przejąć podanie.", ephemeral=True)
             return
+        if not interaction.channel:
+            return
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             await conn.execute("UPDATE media_applications SET claimed_by = ? WHERE channel_id = ?", (interaction.user.id, interaction.channel.id))
             cur = await conn.execute(
@@ -517,7 +532,7 @@ class MediaAppView(discord.ui.View):
             )
             row = await cur.fetchone()
             await conn.commit()
-        if row and interaction.guild:
+        if row and interaction.guild and interaction.message:
             uid, s_idx, nick, link, freq, info = row
             member = interaction.guild.get_member(uid) or interaction.user
             embed = build_media_embed(member, cfg.MEDIA_STAGES[s_idx][0], nick, link, freq, info, interaction.user.id)
@@ -527,6 +542,8 @@ class MediaAppView(discord.ui.View):
 
     @discord.ui.button(label="Edytuj", style=discord.ButtonStyle.secondary, custom_id="media_edit")
     async def edit_app(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.channel:
+            return
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             cur = await conn.execute(
                 "SELECT user_id, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
@@ -547,6 +564,8 @@ class MediaAppView(discord.ui.View):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko Administracja Media może zarządzać podaniami.", ephemeral=True)
             return
+        if not isinstance(interaction.channel, discord.TextChannel):
+            return
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             cur = await conn.execute(
                 "SELECT user_id, stage_index, claimed_by, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
@@ -559,21 +578,28 @@ class MediaAppView(discord.ui.View):
             new_idx = max(0, min(len(cfg.MEDIA_STAGES) - 1, stage_idx + delta))
             stage_name, cat_id, role_id = cfg.MEDIA_STAGES[new_idx]
 
+            role_warn = ""
             member = interaction.guild.get_member(user_id) if interaction.guild else None
             if member and interaction.guild:
-                for _, _, r_id in cfg.MEDIA_STAGES:
-                    if r_id:
-                        role_obj = interaction.guild.get_role(r_id)
-                        if role_obj and role_obj in member.roles:
-                            await member.remove_roles(role_obj)
-                if role_id:
-                    target_role = interaction.guild.get_role(role_id)
-                    if target_role:
-                        await member.add_roles(target_role)
+                try:
+                    for _, _, r_id in cfg.MEDIA_STAGES:
+                        if r_id:
+                            role_obj = interaction.guild.get_role(r_id)
+                            if role_obj and role_obj in member.roles:
+                                await member.remove_roles(role_obj)
+                    if role_id:
+                        target_role = interaction.guild.get_role(role_id)
+                        if target_role:
+                            await member.add_roles(target_role)
+                except discord.Forbidden:
+                    role_warn = " (Uwaga: brak uprawnień do zmiany ról — sprawdź hierarchię rangi bota.)"
 
             cat = interaction.guild.get_channel(cat_id) if interaction.guild else None
             if isinstance(cat, discord.CategoryChannel):
-                await interaction.channel.edit(category=cat)
+                try:
+                    await interaction.channel.edit(category=cat)
+                except discord.Forbidden:
+                    pass
 
             await conn.execute("UPDATE media_applications SET stage_index = ? WHERE channel_id = ?", (new_idx, interaction.channel.id))
             ev = "PROMOTE" if delta > 0 else "DEMOTE"
@@ -582,8 +608,9 @@ class MediaAppView(discord.ui.View):
 
         embed = build_media_embed(member or interaction.user, stage_name, nick, link, freq, info, claimed_by)
         files = build_asset_files(embed, use_logo=True, use_banner=False)
-        await interaction.message.edit(embed=embed, attachments=files)
-        await interaction.response.send_message(f"✅ Zmieniono etap na **{stage_name}**.")
+        if interaction.message:
+            await interaction.message.edit(embed=embed, attachments=files)
+        await interaction.response.send_message(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}")
 
     @discord.ui.button(label="Akceptuj / Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
     async def promote(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -597,6 +624,8 @@ class MediaAppView(discord.ui.View):
     async def close_app(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
             await interaction.response.send_message("❌ Tylko Administracja Media może zamknąć podanie.", ephemeral=True)
+            return
+        if not isinstance(interaction.channel, discord.TextChannel):
             return
         async with db.aiosqlite.connect(db.DB_PATH) as conn:
             await conn.execute("UPDATE media_applications SET status = 'CLOSED' WHERE channel_id = ?", (interaction.channel.id,))
@@ -690,6 +719,9 @@ async def on_ready():
 
     for gid in (cfg.MAIN_GUILD_ID, cfg.MEDIA_GUILD_ID):
         guild_obj = discord.Object(id=gid)
+        if bot.get_guild(gid) is None:
+            print(f"[WARN] Bot nie jest na serwerze guild={gid} — dodaj go przez zaproszenie OAuth2.")
+            continue
         bot.tree.copy_global_to(guild=guild_obj)
         try:
             await bot.tree.sync(guild=guild_obj)
@@ -772,7 +804,8 @@ async def on_message(message: discord.Message):
     if any(w in content_lower for w in cfg.BANNED_WORDS):
         await message.delete()
         try:
-            await message.author.timeout(datetime.timedelta(minutes=5), reason="Wulgaryzmy")
+            if isinstance(message.author, discord.Member):
+                await message.author.timeout(datetime.timedelta(minutes=5), reason="Wulgaryzmy")
         except discord.Forbidden:
             pass
         return
@@ -780,7 +813,8 @@ async def on_message(message: discord.Message):
     if any(d in content_lower for d in cfg.BANNED_DOMAINS):
         await message.delete()
         try:
-            await message.author.timeout(datetime.timedelta(hours=1), reason="Linki / domeny")
+            if isinstance(message.author, discord.Member):
+                await message.author.timeout(datetime.timedelta(hours=1), reason="Linki / domeny")
         except discord.Forbidden:
             pass
         return
@@ -794,9 +828,10 @@ async def on_message(message: discord.Message):
             timestamp=now_pl(),
         )
         embed.set_footer(text=f"Autor: {message.author}")
-        msg = await message.channel.send(content=message.author.mention, embed=embed)
-        await msg.add_reaction("👍")
-        await msg.add_reaction("👎")
+        if isinstance(message.channel, discord.TextChannel):
+            msg = await message.channel.send(content=message.author.mention, embed=embed)
+            await msg.add_reaction("👍")
+            await msg.add_reaction("👎")
         return
 
     async with db.aiosqlite.connect(db.DB_PATH) as conn:
@@ -979,6 +1014,8 @@ async def sync_loop():
 @bot.tree.command(name="panel", description="Wysyła panel (weryfikacja / tickety / media)")
 @app_commands.describe(typ="weryfikacja, tickety lub media")
 async def panel(interaction: discord.Interaction, typ: str):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return
     t = typ.lower().strip()
     if t == "weryfikacja":
         embed = discord.Embed(
@@ -1043,6 +1080,8 @@ async def ogloszenia(
     czcionka: str = "normal",
     baner: bool = True,
 ):
+    if not isinstance(interaction.channel, discord.TextChannel):
+        return
     parts = [style_text(tresc, czcionka)]
     if watek:
         parts.append(f"\n**Wątek:** {style_text(watek, 'bold')}")
@@ -1068,7 +1107,9 @@ async def ogloszenia(
 @bot.tree.command(name="zmiany", description="Publikuje zmiany na serwerze")
 @app_commands.describe(lista_zmian="Wpisz zmiany (każda w nowej linii)")
 async def zmiany(interaction: discord.Interaction, lista_zmian: str):
-    ch = interaction.guild.get_channel(cfg.CH_CHANGES) or interaction.channel
+    ch = (interaction.guild.get_channel(cfg.CH_CHANGES) if interaction.guild else None) or interaction.channel
+    if not isinstance(ch, discord.TextChannel):
+        return
     formatted = "\n".join(f"• {line.strip()}" for line in lista_zmian.splitlines() if line.strip())
     embed = discord.Embed(
         title="🛠️ Zmiany na serwerze",
@@ -1085,8 +1126,12 @@ async def zmiany(interaction: discord.Interaction, lista_zmian: str):
 @bot.tree.command(name="topka", description="Tworzy i podpina auto-aktualizowaną topkę administracji")
 @app_commands.describe(ile="Ile osób pokazać (np. 3, 5, 10)")
 async def topka(interaction: discord.Interaction, ile: int = 3):
+    if not interaction.guild:
+        return
     ile = max(1, min(15, ile))
     ch = interaction.guild.get_channel(cfg.CH_TOP_ADMIN) or interaction.channel
+    if not isinstance(ch, discord.TextChannel):
+        return
     async with db.aiosqlite.connect(db.DB_PATH) as conn:
         cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC LIMIT ?", (ile,))
         rows = await cur.fetchall()
@@ -1117,7 +1162,9 @@ async def staty_sync(interaction: discord.Interaction):
 )
 async def wyniki(interaction: discord.Interaction, gracz: discord.Member, status: str, uwagi: str = "Brak"):
     st = status.lower().strip()
-    ch = interaction.guild.get_channel(cfg.CH_RESULTS) or interaction.channel
+    ch = (interaction.guild.get_channel(cfg.CH_RESULTS) if interaction.guild else None) or interaction.channel
+    if not isinstance(ch, discord.TextChannel):
+        return
     if st == "etap2_tak":
         desc = (
             "Gratulacje! Przeszedłeś do **2 etapu rekrutacji**.\n"
