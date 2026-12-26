@@ -51,7 +51,7 @@ CH_TOP_ADMIN = 1583253531371249774
 CH_LOGS_GENERAL = 1585246921344290918
 CH_LOGS_TICKET = 1585247152291192853
 
-LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "true").lower() in ("1", "true", "yes", "tak")
+LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "false").lower() in ("1", "true", "yes", "tak")
 LOG_AUDIT_STREAM = os.getenv("LOG_AUDIT_STREAM", "true").lower() in ("1", "true", "yes", "tak")
 LOG_PING_EVENTS = os.getenv("LOG_PING_EVENTS", "true").lower() in ("1", "true", "yes", "tak")
 
