@@ -20,7 +20,6 @@ def _normalize_calendar(cal_json: str | None, total_days: int, day_of_month: int
         raw = []
     if not isinstance(raw, list):
         raw = []
-
     cal: list[str] = []
     for i in range(total_days):
         val = raw[i] if i < len(raw) else None
@@ -59,10 +58,7 @@ async def main(reset_message_ids: bool = False):
 
         for uid, d_pct, cal_json, cal_ym, last_reset in rows:
             month_changed = bool(cal_ym and cal_ym != cur_ym)
-            if month_changed:
-                cal = ["O" if i < now.day else "W" for i in range(total_days)]
-            else:
-                cal = _normalize_calendar(cal_json, total_days, now.day)
+            cal = ["O" if i < now.day else "W" for i in range(total_days)] if month_changed else _normalize_calendar(cal_json, total_days, now.day)
 
             day_changed = bool(last_reset and last_reset != today_str)
             if day_changed and not month_changed:
@@ -78,12 +74,8 @@ async def main(reset_message_ids: bool = False):
                 cal[day_idx] = "O"
                 await conn.execute(
                     """UPDATE staff_stats
-                       SET daily_msgs = 0,
-                           daily_closed = 0,
-                           daily_norm_pct = 0,
-                           calendar_json = ?,
-                           calendar_ym = ?,
-                           last_reset_date = ?
+                       SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0,
+                           calendar_json = ?, calendar_ym = ?, last_reset_date = ?
                        WHERE user_id = ?""",
                     (json.dumps(cal), cur_ym, today_str, uid),
                 )
@@ -91,9 +83,7 @@ async def main(reset_message_ids: bool = False):
                 cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
                 await conn.execute(
                     """UPDATE staff_stats
-                       SET calendar_json = ?,
-                           calendar_ym = ?,
-                           last_reset_date = ?
+                       SET calendar_json = ?, calendar_ym = ?, last_reset_date = ?
                        WHERE user_id = ?""",
                     (json.dumps(cal), cur_ym, today_str, uid),
                 )
@@ -103,10 +93,7 @@ async def main(reset_message_ids: bool = False):
 
         await conn.commit()
 
-    print(
-        f"Zsynchronizowano kalendarz dla {len(rows)} osób "
-        f"({cur_ym}, dni: {total_days}, dziś: {now.day}/{total_days})."
-    )
+    print(f"Zsynchronizowano kalendarz dla {len(rows)} osób ({cur_ym}, dni: {total_days}, dziś: {now.day}/{total_days}).")
 
 
 if __name__ == "__main__":
