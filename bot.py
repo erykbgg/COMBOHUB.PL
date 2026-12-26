@@ -1,5 +1,6 @@
 import asyncio
 import calendar as pycal
+from collections import deque
 from contextlib import asynccontextmanager
 import datetime
 import json
@@ -30,6 +31,10 @@ _channel_action_lock: dict[int, asyncio.Lock] = {}
 _seen_audit_ids: set[int] = set()
 _audit_bootstrapped: set[int] = set()
 _msg_log_cooldown: dict[int, float] = {}
+
+_log_queue: asyncio.Queue[tuple[int, int, discord.Embed, discord.abc.User | None]] | None = None
+_log_worker_task: asyncio.Task | None = None
+_log_backoff_until: dict[int, float] = {}
 
 
 def _get_channel_lock(channel_id: int) -> asyncio.Lock:
@@ -109,6 +114,56 @@ def build_asset_files(
     return files
 
 
+async def _safe_defer(interaction: discord.Interaction, *, ephemeral: bool = True) -> bool:
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=ephemeral)
+        return True
+    except (discord.NotFound, discord.HTTPException):
+        return False
+
+
+async def _safe_reply(interaction: discord.Interaction, content: str, *, ephemeral: bool = True) -> None:
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(content, ephemeral=ephemeral)
+        else:
+            await interaction.followup.send(content, ephemeral=ephemeral)
+    except (discord.NotFound, discord.HTTPException):
+        pass
+
+
+async def _safe_followup(interaction: discord.Interaction, content: str, *, ephemeral: bool = True) -> None:
+    try:
+        await interaction.followup.send(content, ephemeral=ephemeral)
+    except (discord.NotFound, discord.HTTPException):
+        pass
+
+
+async def _safe_send_modal(interaction: discord.Interaction, modal: discord.ui.Modal) -> bool:
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_modal(modal)
+            return True
+    except (discord.NotFound, discord.HTTPException):
+        return False
+    return False
+
+
+async def _safe_edit_panel(
+    interaction: discord.Interaction,
+    embed: discord.Embed,
+    view: discord.ui.View,
+) -> None:
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.edit_message(embed=embed, view=view)
+        else:
+            await interaction.edit_original_response(embed=embed, view=view)
+    except (discord.NotFound, discord.HTTPException):
+        pass
+
+
 def style_text(text: str, style: str) -> str:
     s = (style or "normal").lower().strip()
     if s == "bold":
@@ -180,10 +235,6 @@ def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
 
 
 def _day_state_during_day(d_pct: int, current_state: str = "O") -> str:
-    """Stan dnia W TRAKCIE trwania doby (przed 00:00):
-    - >= 100% -> G (zielony)
-    - < 100% (w tym 0%) -> O (pomarańczowy), chyba że ręcznie ustawiono G/R poza automatem.
-    """
     if d_pct >= 100:
         return "G"
     if current_state == "G":
@@ -192,10 +243,6 @@ def _day_state_during_day(d_pct: int, current_state: str = "O") -> str:
 
 
 def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
-    """Stan dnia PO 00:00 (rozliczenie zakończonego dnia):
-    - >= 100% lub już G -> G (zielony)
-    - < 100% -> R (czerwony)
-    """
     if d_pct >= 100 or current_state == "G":
         return "G"
     return "R"
@@ -311,30 +358,65 @@ async def rebalance_staff_ranks(conn, target_user_id: int, desired_rank: int):
         await conn.execute("UPDATE staff_stats SET weekly_points = ? WHERE user_id = ?", (pts, uid))
 
 
-async def send_general_log(guild: discord.Guild, embed: discord.Embed, *, avatar_user: discord.abc.User | None = None):
+async def _log_worker():
+    assert _log_queue is not None
+    recent_by_ch: dict[int, deque[float]] = {}
+    while True:
+        guild_id, channel_id, embed, avatar_user = await _log_queue.get()
+        try:
+            now_m = time.monotonic()
+            backoff = _log_backoff_until.get(channel_id, 0.0)
+            if now_m < backoff:
+                await asyncio.sleep(min(backoff - now_m, 5.0))
+
+            guild = bot.get_guild(guild_id)
+            ch = guild.get_channel(channel_id) if guild else None
+            if not isinstance(ch, discord.TextChannel):
+                continue
+
+            dq = recent_by_ch.setdefault(channel_id, deque(maxlen=4))
+            if len(dq) == dq.maxlen and (time.monotonic() - dq[0]) < 2.2:
+                await asyncio.sleep(2.2 - (time.monotonic() - dq[0]))
+
+            files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=avatar_user)
+            await ch.send(embed=embed, files=files)
+            recent_by_ch[channel_id].append(time.monotonic())
+        except discord.HTTPException as exc:
+            if exc.status == 429:
+                retry_after = float(getattr(exc, "retry_after", 5.0) or 5.0)
+                _log_backoff_until[channel_id] = time.monotonic() + min(retry_after + 1.0, 30.0)
+        except Exception:
+            pass
+        finally:
+            _log_queue.task_done()
+
+
+def _enqueue_log(guild: discord.Guild, channel_id: int, embed: discord.Embed, avatar_user: discord.abc.User | None = None):
+    global _log_queue, _log_worker_task
     if guild.id != cfg.MAIN_GUILD_ID:
         return
-    ch = guild.get_channel(cfg.CH_LOGS_GENERAL)
-    if not isinstance(ch, discord.TextChannel):
-        return
-    files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=avatar_user)
+    if _log_queue is None:
+        _log_queue = asyncio.Queue(maxsize=400)
+    if _log_worker_task is None or _log_worker_task.done():
+        _log_worker_task = asyncio.create_task(_log_worker())
+    if _log_queue.full():
+        try:
+            _log_queue.get_nowait()
+            _log_queue.task_done()
+        except asyncio.QueueEmpty:
+            pass
     try:
-        await ch.send(embed=embed, files=files)
-    except discord.HTTPException:
+        _log_queue.put_nowait((guild.id, channel_id, embed, avatar_user))
+    except asyncio.QueueFull:
         pass
+
+
+async def send_general_log(guild: discord.Guild, embed: discord.Embed, *, avatar_user: discord.abc.User | None = None):
+    _enqueue_log(guild, cfg.CH_LOGS_GENERAL, embed, avatar_user)
 
 
 async def send_ticket_log(guild: discord.Guild, embed: discord.Embed, *, avatar_user: discord.abc.User | None = None):
-    if guild.id != cfg.MAIN_GUILD_ID:
-        return
-    ch = guild.get_channel(cfg.CH_LOGS_TICKET)
-    if not isinstance(ch, discord.TextChannel):
-        return
-    files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=avatar_user)
-    try:
-        await ch.send(embed=embed, files=files)
-    except discord.HTTPException:
-        pass
+    _enqueue_log(guild, cfg.CH_LOGS_TICKET, embed, avatar_user)
 
 
 async def _find_audit_entry(
@@ -490,10 +572,7 @@ class VerifyView(discord.ui.View):
                     role_msg = f" Otrzymałeś rangę {role.mention}."
                 except discord.Forbidden:
                     role_msg = " (Nie udało się nadać rangi — sprawdź hierarchię ról bota.)"
-        await interaction.response.send_message(
-            f"✅ Zweryfikowano na rangę **Gracz**!{role_msg}",
-            ephemeral=True,
-        )
+        await _safe_reply(interaction, f"✅ Zweryfikowano na rangę **Gracz**!{role_msg}", ephemeral=True)
 
 
 # ---------------- TICKETY ----------------
@@ -506,7 +585,7 @@ class BaseTicketModal(discord.ui.Modal):
         guild = interaction.guild
         if not guild or not isinstance(interaction.user, discord.Member):
             return
-        await interaction.response.defer(ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
 
         cat_name, _, cat_emoji, cat_id = _ticket_cat_meta(self.cat_key)
         category = guild.get_channel(cat_id)
@@ -550,7 +629,7 @@ class BaseTicketModal(discord.ui.Modal):
             timestamp=now_pl(),
         )
         await send_ticket_log(guild, log_embed, avatar_user=interaction.user)
-        await interaction.followup.send(f"✅ Utworzono ticket: {channel.mention}", ephemeral=True)
+        await _safe_followup(interaction, f"✅ Utworzono ticket: {channel.mention}", ephemeral=True)
 
 
 class UnbanModal(BaseTicketModal, title="Niesłuszny ban"):
@@ -669,7 +748,7 @@ class TicketControlsView(discord.ui.View):
     @discord.ui.button(label="Przejmij ticket", style=discord.ButtonStyle.primary, custom_id="ticket_claim")
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
-            await interaction.response.send_message("❌ Tylko administracja może przejąć ticket.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Tylko administracja może przejąć ticket.", ephemeral=True)
             return
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
@@ -682,10 +761,10 @@ class TicketControlsView(discord.ui.View):
                 )
                 row = await cur.fetchone()
                 if not row or row[1]:
-                    await interaction.response.send_message("❌ Ticket jest zamknięty.", ephemeral=True)
+                    await _safe_reply(interaction, "❌ Ticket jest zamknięty.", ephemeral=True)
                     return
                 if row[0] is not None:
-                    await interaction.response.send_message(f"❌ Ticket już przejął <@{row[0]}>.", ephemeral=True)
+                    await _safe_reply(interaction, f"❌ Ticket już przejął <@{row[0]}>.", ephemeral=True)
                     return
                 await conn.execute(
                     "UPDATE tickets SET claimed_by = ? WHERE channel_id = ?",
@@ -733,12 +812,11 @@ class TicketControlsView(discord.ui.View):
                 pass
 
         star_txt = f" oraz {ticket_star.mention}" if ticket_star else ""
-        try:
-            await interaction.response.send_message(
-                f"📌 Ticket przejęty przez {interaction.user.mention}. Dostęp ma autor ticketu, osoba przejmująca{star_txt}."
-            )
-        except discord.HTTPException:
-            pass
+        await _safe_reply(
+            interaction,
+            f"📌 Ticket przejęty przez {interaction.user.mention}. Dostęp ma autor ticketu, osoba przejmująca{star_txt}.",
+            ephemeral=False,
+        )
 
         claim_log = discord.Embed(
             title=f"📌 Przejęto ticket — {interaction.channel.name}",
@@ -756,18 +834,12 @@ class TicketControlsView(discord.ui.View):
     @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
-            try:
-                await interaction.response.send_message("❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
-            except discord.HTTPException:
-                pass
+            await _safe_reply(interaction, "❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
             return
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.defer(ephemeral=False)
-        except (discord.NotFound, discord.HTTPException):
+        if not await _safe_defer(interaction, ephemeral=False):
             return
 
         now = now_pl()
@@ -782,10 +854,7 @@ class TicketControlsView(discord.ui.View):
                 )
                 row = await cur.fetchone()
                 if not row or row[0]:
-                    try:
-                        await interaction.followup.send("ℹ️ Ten ticket jest już zamknięty.", ephemeral=True)
-                    except discord.HTTPException:
-                        pass
+                    await _safe_followup(interaction, "ℹ️ Ten ticket jest już zamknięty.", ephemeral=True)
                     return
                 _, author_id, cat_key, claimed_by = row
                 await conn.execute("UPDATE tickets SET closed = 1 WHERE channel_id = ?", (interaction.channel.id,))
@@ -824,11 +893,7 @@ class TicketControlsView(discord.ui.View):
             except discord.HTTPException:
                 pass
 
-        try:
-            await interaction.followup.send("🔒 Ticket zamknie się za 5 sekund...")
-        except discord.HTTPException:
-            pass
-
+        await _safe_followup(interaction, "🔒 Ticket zamknie się za 5 sekund...", ephemeral=False)
         asyncio.create_task(_run_sync_once())
 
         cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
@@ -875,7 +940,7 @@ class TicketSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         key = self.values[0]
         modal_cls = TICKET_MODALS.get(key, OtherTicketModal)
-        await interaction.response.send_modal(modal_cls())
+        await _safe_send_modal(interaction, modal_cls())
 
 
 class TicketPanelView(discord.ui.View):
@@ -935,7 +1000,8 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
         guild = interaction.guild
         if not guild or not isinstance(interaction.user, discord.Member):
             return
-        await interaction.response.defer(ephemeral=True)
+        if not await _safe_defer(interaction, ephemeral=True):
+            return
 
         stage_name, cat_id, _ = cfg.MEDIA_STAGES[0]
         cat = guild.get_channel(cat_id)
@@ -969,7 +1035,7 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
                 await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_OPEN', ?)", (interaction.user.name,))
                 await conn.commit()
 
-        await interaction.followup.send(f"✅ Złożono podanie na rangę medialną: {ch.mention}", ephemeral=True)
+        await _safe_followup(interaction, f"✅ Złożono podanie na rangę medialną: {ch.mention}", ephemeral=True)
 
 
 class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną"):
@@ -992,7 +1058,8 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną
     async def on_submit(self, interaction: discord.Interaction):
         if not interaction.channel:
             return
-        await interaction.response.defer(ephemeral=True)
+        if not await _safe_defer(interaction, ephemeral=True):
+            return
         async with _db_lock:
             async with _open_db() as conn:
                 cur = await conn.execute(
@@ -1001,7 +1068,7 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną
                 )
                 row = await cur.fetchone()
                 if not row:
-                    await interaction.followup.send("❌ Nie znaleziono podania w bazie.", ephemeral=True)
+                    await _safe_followup(interaction, "❌ Nie znaleziono podania w bazie.", ephemeral=True)
                     return
                 user_id, stage_idx = row
                 await conn.execute(
@@ -1028,7 +1095,7 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną
                 await msg.edit(embed=embed, view=MediaAppView())
             except discord.HTTPException:
                 pass
-        await interaction.followup.send("✅ Zaktualizowano podanie.", ephemeral=True)
+        await _safe_followup(interaction, "✅ Zaktualizowano podanie.", ephemeral=True)
 
 
 class MediaAppView(discord.ui.View):
@@ -1050,22 +1117,23 @@ class MediaAppView(discord.ui.View):
                 )
                 row = await cur.fetchone()
         if not row:
-            await interaction.response.send_message("❌ Nie znaleziono podania.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Nie znaleziono podania.", ephemeral=True)
             return
         uid, msg_id, nick, link, freq, info = row
         is_staff = isinstance(interaction.user, discord.Member) and self.is_media_staff(interaction.user)
         if interaction.user.id != uid and not is_staff:
-            await interaction.response.send_message("❌ Możesz edytować tylko własne podanie.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Możesz edytować tylko własne podanie.", ephemeral=True)
             return
-        await interaction.response.send_modal(MediaEditModal(msg_id, nick, link, freq, info))
+        await _safe_send_modal(interaction, MediaEditModal(msg_id, nick, link, freq, info))
 
     async def _shift_stage(self, interaction: discord.Interaction, delta: int):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
-            await interaction.response.send_message("❌ Tylko Administracja Media może zarządzać podaniami.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Tylko Administracja Media może zarządzać podaniami.", ephemeral=True)
             return
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
-        await interaction.response.defer(ephemeral=False)
+        if not await _safe_defer(interaction, ephemeral=False):
+            return
 
         lock = _get_channel_lock(interaction.channel.id)
         async with lock:
@@ -1077,7 +1145,7 @@ class MediaAppView(discord.ui.View):
                     )
                     row = await cur.fetchone()
                     if not row:
-                        await interaction.followup.send("❌ Nie znaleziono podania w bazie.")
+                        await _safe_followup(interaction, "❌ Nie znaleziono podania w bazie.", ephemeral=False)
                         return
                     user_id, msg_id, stage_idx, nick, link, freq, info = row
                     new_idx = max(0, min(len(cfg.MEDIA_STAGES) - 1, stage_idx + delta))
@@ -1148,7 +1216,7 @@ class MediaAppView(discord.ui.View):
                 await msg.edit(embed=embed, view=MediaAppView())
             except discord.HTTPException:
                 pass
-        await interaction.followup.send(f"✅ Zmieniono etap na **{stage_name}**.{role_warn}{ch_warn}")
+        await _safe_followup(interaction, f"✅ Zmieniono etap na **{stage_name}**.{role_warn}{ch_warn}", ephemeral=False)
 
     @discord.ui.button(label="Awans", style=discord.ButtonStyle.success, custom_id="media_promote")
     async def promote(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1161,11 +1229,11 @@ class MediaAppView(discord.ui.View):
     @discord.ui.button(label="Zamknij", style=discord.ButtonStyle.danger, custom_id="media_close")
     async def close_app(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_media_staff(interaction.user):
-            await interaction.response.send_message("❌ Tylko Administracja Media może zamknąć podanie.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Tylko Administracja Media może zamknąć podanie.", ephemeral=True)
             return
         if not isinstance(interaction.channel, discord.TextChannel):
             return
-        await interaction.response.send_message("🔒 Zamykam podanie...")
+        await _safe_reply(interaction, "🔒 Zamykam podanie...", ephemeral=False)
         async with _db_lock:
             async with _open_db() as conn:
                 await conn.execute("UPDATE media_applications SET status = 'CLOSED' WHERE channel_id = ?", (interaction.channel.id,))
@@ -1188,7 +1256,7 @@ class MediaPanelView(discord.ui.View):
         custom_id="media_apply_btn",
     )
     async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(MediaAppModal())
+        await _safe_send_modal(interaction, MediaAppModal())
 
 
 # ---------------- MODALE DO /OGLOSZENIA I /ZMIANY ----------------
@@ -1232,7 +1300,7 @@ class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"
         files = build_asset_files(embed, use_logo=True, use_banner=baner)
         allowed = discord.AllowedMentions(everyone=True, roles=True, users=True)
         await interaction.channel.send(content=ping or None, embed=embed, files=files, allowed_mentions=allowed)
-        await interaction.response.send_message("✅ Opublikowano ogłoszenie.", ephemeral=True)
+        await _safe_reply(interaction, "✅ Opublikowano ogłoszenie.", ephemeral=True)
 
 
 class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
@@ -1258,7 +1326,7 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
         embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%y %H:%M')}")
         files = build_asset_files(embed, use_logo=True, use_banner=False)
         await ch.send(embed=embed, files=files)
-        await interaction.response.send_message("✅ Wysłano zmiany.", ephemeral=True)
+        await _safe_reply(interaction, "✅ Wysłano zmiany.", ephemeral=True)
 
 
 # ---------------- GUI EDYCJI STATYSTYK ----------------
@@ -1376,13 +1444,13 @@ class StatyFieldValueModal(discord.ui.Modal):
                     if ":" in up:
                         d_s, st_s = [x.strip() for x in up.split(":", 1)]
                         if not d_s.isdigit() or st_s not in {"G", "R", "O", "W"}:
-                            await interaction.response.send_message("❌ Format: `dzien:stan` (np. `26:G`).", ephemeral=True)
+                            await _safe_reply(interaction, "❌ Format: `dzien:stan` (np. `26:G`).", ephemeral=True)
                             return
                         cal[max(0, min(total_days - 1, int(d_s) - 1))] = st_s
                     elif len(up) == total_days and set(up) <= {"G", "R", "O", "W"}:
                         cal = list(up)
                     else:
-                        await interaction.response.send_message(f"❌ Podaj `dzien:stan` lub {total_days} znaków G/R/O/W.", ephemeral=True)
+                        await _safe_reply(interaction, f"❌ Podaj `dzien:stan` lub {total_days} znaków G/R/O/W.", ephemeral=True)
                         return
                     await conn.execute(
                         "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
@@ -1397,7 +1465,7 @@ class StatyFieldValueModal(discord.ui.Modal):
         try:
             num = int(raw)
         except ValueError:
-            await interaction.response.send_message("❌ Podaj poprawną liczbę całkowitą.", ephemeral=True)
+            await _safe_reply(interaction, "❌ Podaj poprawną liczbę całkowitą.", ephemeral=True)
             return
 
         async with _db_lock:
@@ -1483,7 +1551,7 @@ class StatyActionSelect(discord.ui.Select):
         lbl, default_val = labels[field]
         if mode == "add":
             default_val = "10" if field != "weekly_points" else "20"
-        await interaction.response.send_modal(StatyFieldValueModal(self.panel_view, field, mode, lbl, default_val))
+        await _safe_send_modal(interaction, StatyFieldValueModal(self.panel_view, field, mode, lbl, default_val))
 
 
 class StatyEditorView(discord.ui.View):
@@ -1496,10 +1564,7 @@ class StatyEditorView(discord.ui.View):
         data = await _fetch_staff_stat_row(self.target.id)
         rank, total = await _get_staff_rank(self.target.id)
         embed = build_staty_gui_embed(interaction.guild, self.target, data, rank, total)
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=self)
-        else:
-            await interaction.response.edit_message(embed=embed, view=self)
+        await _safe_edit_panel(interaction, embed, self)
 
     async def _set_day_cal(self, interaction: discord.Interaction, day_offset: int, state: str):
         now = now_pl()
@@ -1566,7 +1631,7 @@ class StatyEditorView(discord.ui.View):
 
     @discord.ui.button(label="Sync topki i staty", style=discord.ButtonStyle.primary, row=3)
     async def force_sync(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
+        await _safe_defer(interaction, ephemeral=True)
         await _run_sync_once()
         await self.refresh_panel(interaction)
 
@@ -1617,7 +1682,10 @@ async def remove_staff_stat_channel(member: discord.Member):
             if row and row[0]:
                 ch = member.guild.get_channel(row[0])
                 if isinstance(ch, discord.TextChannel):
-                    await ch.delete(reason="Utrata rangi Administracja serwera")
+                    try:
+                        await ch.delete(reason="Utrata rangi Administracja serwera")
+                    except discord.HTTPException:
+                        pass
             await conn.execute("DELETE FROM staff_stats WHERE user_id = ?", (member.id,))
             await conn.commit()
 
@@ -1677,8 +1745,13 @@ async def _flush_role_log(guild: discord.Guild, user_id: int):
 # ---------------- EVENTY ----------------
 @bot.event
 async def on_ready():
-    global _ready_once
+    global _ready_once, _log_queue, _log_worker_task
     await db.init_db()
+    if _log_queue is None:
+        _log_queue = asyncio.Queue(maxsize=400)
+    if _log_worker_task is None or _log_worker_task.done():
+        _log_worker_task = asyncio.create_task(_log_worker())
+
     if not _ready_once:
         _ready_once = True
         bot.add_view(VerifyView())
@@ -2258,7 +2331,10 @@ async def on_message(message: discord.Message):
             for att in message.attachments
         )
         if any(w in content_lower for w in cfg.BANNED_WORDS):
-            await message.delete()
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
             timeout_applied = False
             try:
                 if isinstance(message.author, discord.Member):
@@ -2281,7 +2357,10 @@ async def on_message(message: discord.Message):
             return
 
         if any(d in content_lower for d in cfg.BANNED_DOMAINS):
-            await message.delete()
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
             timeout_applied = False
             try:
                 if isinstance(message.author, discord.Member):
@@ -2304,7 +2383,10 @@ async def on_message(message: discord.Message):
             return
 
         if has_image:
-            await message.delete()
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
             timeout_applied = False
             try:
                 if isinstance(message.author, discord.Member):
@@ -2344,7 +2426,7 @@ async def on_message(message: discord.Message):
 
         if cfg.LOG_MESSAGE_CREATE and message.channel.id != cfg.CH_SUGGESTIONS:
             now_m = time.monotonic()
-            if now_m - _msg_log_cooldown.get(message.author.id, 0.0) >= 1.5:
+            if now_m - _msg_log_cooldown.get(message.author.id, 0.0) >= 2.0:
                 _msg_log_cooldown[message.author.id] = now_m
                 att_txt = ", ".join(a.filename for a in message.attachments) if message.attachments else ""
                 msg_embed = discord.Embed(
@@ -2361,7 +2443,10 @@ async def on_message(message: discord.Message):
                 await send_general_log(message.guild, msg_embed, avatar_user=message.author)
 
     if message.channel.id == cfg.CH_SUGGESTIONS:
-        await message.delete()
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
         embed = discord.Embed(
             title="🔍 Propozycja gracza",
             description=message.content,
@@ -2372,8 +2457,11 @@ async def on_message(message: discord.Message):
         embed.set_footer(text=f"Autor: {message.author}")
         if isinstance(message.channel, discord.TextChannel):
             msg = await message.channel.send(content=message.author.mention, embed=embed)
-            await msg.add_reaction("👍")
-            await msg.add_reaction("👎")
+            try:
+                await msg.add_reaction("👍")
+                await msg.add_reaction("👎")
+            except discord.HTTPException:
+                pass
         return
 
     now = now_pl()
@@ -2572,6 +2660,8 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
                         (msg.id, cal_s, cur_ym, user_id),
                     )
+                except discord.HTTPException:
+                    pass
 
             t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
             t_row = await t_cur.fetchone()
@@ -2593,6 +2683,8 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         files = build_asset_files(t_embed, use_logo=True, use_banner=False)
                         t_msg = await t_ch.send(embed=t_embed, files=files)
                         await conn.execute("UPDATE top_board SET message_id = ? WHERE guild_id = ?", (t_msg.id, guild.id))
+                    except discord.HTTPException:
+                        pass
 
             if run_day_rollover and now.hour == 0 and now.minute == 0:
                 media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
@@ -2628,10 +2720,11 @@ async def sync_loop():
 @app_commands.describe(typ="weryfikacja, tickety lub media")
 async def panel(interaction: discord.Interaction, typ: str):
     if not isinstance(interaction.channel, discord.TextChannel):
-        await interaction.response.send_message("To nie jest kanał tekstowy.", ephemeral=True)
+        await _safe_reply(interaction, "To nie jest kanał tekstowy.", ephemeral=True)
         return
 
-    await interaction.response.defer(ephemeral=True)
+    if not await _safe_defer(interaction, ephemeral=True):
+        return
     t = typ.lower().strip()
     if t == "weryfikacja":
         embed = discord.Embed(
@@ -2647,7 +2740,7 @@ async def panel(interaction: discord.Interaction, typ: str):
         embed.set_footer(text="ComboHub.pl")
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=VerifyView())
-        await interaction.followup.send("Wysłano panel weryfikacji.", ephemeral=True)
+        await _safe_followup(interaction, "Wysłano panel weryfikacji.", ephemeral=True)
     elif t == "tickety":
         cat_lines = []
         for key in cfg.TICKET_CATEGORIES:
@@ -2664,7 +2757,7 @@ async def panel(interaction: discord.Interaction, typ: str):
         )
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=TicketPanelView())
-        await interaction.followup.send("Wysłano panel ticketów.", ephemeral=True)
+        await _safe_followup(interaction, "Wysłano panel ticketów.", ephemeral=True)
     elif t == "media":
         embed = discord.Embed(
             title="🎬 Złóż podanie na rangę medialną — ComboHub.pl",
@@ -2673,19 +2766,19 @@ async def panel(interaction: discord.Interaction, typ: str):
         )
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=MediaPanelView())
-        await interaction.followup.send("Wysłano panel rekrutacji.", ephemeral=True)
+        await _safe_followup(interaction, "Wysłano panel rekrutacji.", ephemeral=True)
     else:
-        await interaction.followup.send("Użyj: `weryfikacja`, `tickety` lub `media`.", ephemeral=True)
+        await _safe_followup(interaction, "Użyj: `weryfikacja`, `tickety` lub `media`.", ephemeral=True)
 
 
 @bot.tree.command(name="ogloszenia", description="Otwiera okno HUD/GUI do tworzenia ogłoszenia")
 async def ogloszenia(interaction: discord.Interaction):
-    await interaction.response.send_modal(OgloszenieModal())
+    await _safe_send_modal(interaction, OgloszenieModal())
 
 
 @bot.tree.command(name="zmiany", description="Otwiera okno HUD/GUI do publikacji zmian")
 async def zmiany(interaction: discord.Interaction):
-    await interaction.response.send_modal(ZmianyModal())
+    await _safe_send_modal(interaction, ZmianyModal())
 
 
 @bot.tree.command(name="media_changelog", description="Wysyła podsumowanie changelog Media na kanał")
@@ -2694,10 +2787,11 @@ async def media_changelog(interaction: discord.Interaction, wyczysc: bool = Fals
     media_guild = bot.get_guild(cfg.MEDIA_GUILD_ID)
     ch_mc = media_guild.get_channel(cfg.CH_MEDIA_CHANGELOG) if media_guild else None
     if not isinstance(ch_mc, discord.TextChannel):
-        await interaction.response.send_message("❌ Nie znaleziono kanału `CH_MEDIA_CHANGELOG`.", ephemeral=True)
+        await _safe_reply(interaction, "❌ Nie znaleziono kanału `CH_MEDIA_CHANGELOG`.", ephemeral=True)
         return
 
-    await interaction.response.defer(ephemeral=True)
+    if not await _safe_defer(interaction, ephemeral=True):
+        return
     now = now_pl()
     async with _db_lock:
         async with _open_db() as conn:
@@ -2708,7 +2802,8 @@ async def media_changelog(interaction: discord.Interaction, wyczysc: bool = Fals
                 await conn.execute("DELETE FROM media_changelog")
                 await conn.commit()
 
-    await interaction.followup.send(
+    await _safe_followup(
+        interaction,
         f"✅ Wysłano changelog Media na {ch_mc.mention}" + (" (wyczyszczono licznik)." if wyczysc else "."),
         ephemeral=True,
     )
@@ -2723,6 +2818,8 @@ async def topka(interaction: discord.Interaction, ile: int = 3):
     ch = interaction.guild.get_channel(cfg.CH_TOP_ADMIN) or interaction.channel
     if not isinstance(ch, discord.TextChannel):
         return
+    if not await _safe_defer(interaction, ephemeral=True):
+        return
     async with _db_lock:
         async with _open_db() as conn:
             cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC LIMIT ?", (ile,))
@@ -2735,16 +2832,18 @@ async def topka(interaction: discord.Interaction, ile: int = 3):
                 (interaction.guild.id, ch.id, msg.id, ile),
             )
             await conn.commit()
-    await interaction.response.send_message("✅ Utworzono i podpięto auto-aktualizowaną topkę.", ephemeral=True)
+    await _safe_followup(interaction, "✅ Utworzono i podpięto auto-aktualizowaną topkę.", ephemeral=True)
 
 
 @bot.tree.command(name="staty_sync", description="Tworzy i synchronizuje kanały statystyk dla całej administracji")
 async def staty_sync(interaction: discord.Interaction):
     if not interaction.guild:
         return
+    if not await _safe_defer(interaction, ephemeral=True):
+        return
     count = await sync_all_staff_stat_channels(interaction.guild)
     await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
-    await interaction.response.send_message(f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
+    await _safe_followup(interaction, f"✅ Zsynchronizowano kanały statystyk dla **{count}** osób z administracji.", ephemeral=True)
 
 
 @bot.tree.command(name="staty_edytuj", description="Otwiera interaktywne GUI pełnej edycji statystyk administratora")
@@ -2753,7 +2852,7 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
     if not interaction.guild:
         return
     if not isinstance(interaction.user, discord.Member) or not any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles):
-        await interaction.response.send_message("❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
+        await _safe_reply(interaction, "❌ Brak uprawnień do edycji statystyk.", ephemeral=True)
         return
 
     now = now_pl()
@@ -2771,7 +2870,10 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
     data = await _fetch_staff_stat_row(admin.id)
     rank, total = await _get_staff_rank(admin.id)
     embed = build_staty_gui_embed(interaction.guild, admin, data, rank, total)
-    await interaction.response.send_message(embed=embed, view=StatyEditorView(admin), ephemeral=True)
+    try:
+        await interaction.response.send_message(embed=embed, view=StatyEditorView(admin), ephemeral=True)
+    except (discord.NotFound, discord.HTTPException):
+        pass
 
 
 @bot.tree.command(name="wyniki", description="Wysyła wynik rekrutacji / II etapu")
@@ -2805,7 +2907,7 @@ async def wyniki(interaction: discord.Interaction, gracz: discord.Member, status
     embed.set_thumbnail(url=gracz.display_avatar.url)
     files = build_asset_files(embed, use_logo=False, use_banner=True)
     await ch.send(content=gracz.mention, embed=embed, files=files)
-    await interaction.response.send_message("✅ Wysłano wynik.", ephemeral=True)
+    await _safe_reply(interaction, "✅ Wysłano wynik.", ephemeral=True)
 
 
 if __name__ == "__main__":
