@@ -179,12 +179,26 @@ def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
     return cal
 
 
-def _day_state_from_pct(d_pct: int, current_state: str = "W") -> str:
+def _day_state_during_day(d_pct: int, current_state: str = "O") -> str:
+    """Stan dnia W TRAKCIE trwania doby (przed 00:00):
+    - >= 100% -> G (zielony)
+    - < 100% (w tym 0%) -> O (pomarańczowy), chyba że ręcznie ustawiono G/R poza automatem.
+    """
     if d_pct >= 100:
         return "G"
-    if d_pct > 0:
-        return "O" if current_state != "G" else "G"
-    return current_state if current_state in {"G", "O"} else "R"
+    if current_state == "G":
+        return "G"
+    return "O"
+
+
+def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
+    """Stan dnia PO 00:00 (rozliczenie zakończonego dnia):
+    - >= 100% lub już G -> G (zielony)
+    - < 100% -> R (czerwony)
+    """
+    if d_pct >= 100 or current_state == "G":
+        return "G"
+    return "R"
 
 
 def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> str:
@@ -192,7 +206,7 @@ def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> s
     squares = []
     for i in range(total_days):
         day_num = i + 1
-        state = cal[i] if i < len(cal) and cal[i] in mapping else ("W" if day_num > day_of_month else "R")
+        state = cal[i] if i < len(cal) and cal[i] in mapping else ("W" if day_num > day_of_month else "O")
         squares.append(mapping[state])
     rows = ["".join(squares[i:i + 7]) for i in range(0, total_days, 7)]
     grid = "\n".join(rows)
@@ -1266,8 +1280,21 @@ async def _fetch_staff_stat_row(user_id: int):
             )
             row = await cur.fetchone()
             await conn.commit()
+    if not row:
+        cal = ["O"] * total_days
+        return {
+            "channel_id": None,
+            "message_id": None,
+            "daily_msgs": 0,
+            "daily_closed": 0,
+            "daily_norm_pct": 0,
+            "weekly_points": 0,
+            "calendar": cal,
+            "total_days": total_days,
+            "last_reset_date": today_str,
+        }
     ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset = row
-    cal = ["W"] * total_days if cal_ym != cur_ym else _normalize_calendar(cal_json, total_days)
+    cal = ["O"] * total_days if cal_ym != cur_ym else _normalize_calendar(cal_json, total_days)
     return {
         "channel_id": ch_id,
         "message_id": msg_id,
@@ -1291,7 +1318,7 @@ async def _get_staff_rank(user_id: int) -> tuple[int, int]:
     return (rows.index(user_id) + 1, len(rows))
 
 
-def build_staty_gui_embed(guild: discord.Guild, target: discord.Member, data: dict, rank: int, total: int) -> discord.Embed:
+def build_staty_gui_embed(guild: discord.Guild | None, target: discord.Member, data: dict, rank: int, total: int) -> discord.Embed:
     now = now_pl()
     total_days = data.get("total_days", days_in_month(now.year, now.month))
     day_idx = max(0, min(total_days - 1, now.day - 1))
@@ -1344,7 +1371,7 @@ class StatyFieldValueModal(discord.ui.Modal):
                 async with _open_db() as conn:
                     cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (target_id,))
                     row = await cur.fetchone()
-                    cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
+                    cal = ["O"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
                     up = raw.upper()
                     if ":" in up:
                         d_s, st_s = [x.strip() for x in up.split(":", 1)]
@@ -1386,7 +1413,8 @@ class StatyFieldValueModal(discord.ui.Modal):
                         "SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points FROM staff_stats WHERE user_id = ?",
                         (target_id,),
                     )
-                    d_msgs, d_closed, d_pct, w_pts = await cur.fetchone()
+                    row = await cur.fetchone()
+                    d_msgs, d_closed, d_pct, w_pts = row if row else (0, 0, 0, 0)
 
                     if self.field == "daily_msgs":
                         new_msgs = max(0, d_msgs + num if self.mode == "add" else num)
@@ -1482,7 +1510,7 @@ class StatyEditorView(discord.ui.View):
             async with _open_db() as conn:
                 cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (self.target.id,))
                 row = await cur.fetchone()
-                cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
+                cal = ["O"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
                 cal[day_idx] = state
                 await conn.execute(
                     "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
@@ -1543,7 +1571,7 @@ class StatyEditorView(discord.ui.View):
         await self.refresh_panel(interaction)
 
 
-# ---------------- STATYSTYSTYKI ADMINISTRACJI ----------------
+# ---------------- STATYSTYKI ADMINISTRACJI ----------------
 async def ensure_staff_stat_channel(member: discord.Member):
     guild = member.guild
     cat = guild.get_channel(cfg.CAT_ADMIN_STATS)
@@ -2448,18 +2476,19 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
             if run_day_rollover:
                 for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset) in enumerate(rows):
                     month_changed = bool(cal_ym and cal_ym != cur_ym)
-                    cal = ["W"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
+                    cal = ["O"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
 
                     if last_reset and last_reset != today_str and not month_changed:
                         try:
                             prev_date = datetime.date.fromisoformat(last_reset)
                             if ym_key(prev_date) == cur_ym:
                                 prev_idx = max(0, min(total_days - 1, prev_date.day - 1))
-                                cal[prev_idx] = "G" if d_pct >= 100 else ("O" if d_pct > 0 else "R")
+                                cal[prev_idx] = _day_state_at_midnight(d_pct, cal[prev_idx])
                         except ValueError:
                             pass
 
                     if (last_reset and last_reset != today_str) or month_changed:
+                        cal[day_idx] = "O"
                         cal_s = json.dumps(cal)
                         await conn.execute(
                             """UPDATE staff_stats
@@ -2470,6 +2499,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         )
                         rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, cur_ym, today_str)
                     elif not cal_ym or not last_reset:
+                        cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
                         cal_s = json.dumps(cal)
                         await conn.execute(
                             "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ?, last_reset_date = ? WHERE user_id = ?",
@@ -2497,8 +2527,8 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                 if not isinstance(ch, discord.TextChannel):
                     ch = await ensure_staff_stat_channel(member)
 
-                cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
-                cal[day_idx] = _day_state_from_pct(d_pct, cal[day_idx])
+                cal = ["O"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
+                cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
                 cal_s = json.dumps(cal)
 
                 rank_note = ""
