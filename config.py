@@ -55,6 +55,8 @@ LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "false").lower() in ("1", "
 LOG_AUDIT_STREAM = os.getenv("LOG_AUDIT_STREAM", "true").lower() in ("1", "true", "yes", "tak")
 LOG_PING_EVENTS = os.getenv("LOG_PING_EVENTS", "true").lower() in ("1", "true", "yes", "tak")
 
+SYNC_INTERVAL_MINUTES = _env_int("SYNC_INTERVAL_MINUTES", 1)
+
 CAT_ADMIN_STATS = 1583252768339271818
 TICKET_CATEGORIES = {
     "unban": ("Niesłuszny ban", "Zostałeś niesłusznie zbanowany?", "⚖️", 1583228919316746271),
@@ -126,3 +128,4 @@ class StaffPointRules:
 
 
 RULES = StaffPointRules()
+```[cite: 3, 4]
