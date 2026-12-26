@@ -22,6 +22,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 _db_lock = asyncio.Lock()
 _sync_lock = asyncio.Lock()
+_ready_once = False
 _role_log_buffer: dict[tuple[int, int], dict] = {}
 _channel_rename_cooldown: dict[int, float] = {}
 _channel_action_lock: dict[int, asyncio.Lock] = {}
@@ -164,6 +165,8 @@ def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
     try:
         raw = json.loads(cal_json or "[]")
     except Exception:
+        raw = []
+    if not isinstance(raw, list):
         raw = []
     cal = [c if c in {"G", "R", "O", "W"} else "W" for c in raw[:total_days]]
     while len(cal) < total_days:
@@ -688,7 +691,10 @@ class TicketControlsView(discord.ui.View):
         if ticket_star:
             overwrites[ticket_star] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
-        await interaction.channel.edit(overwrites=overwrites, reason=f"Ticket przejęty przez {interaction.user}")
+        try:
+            await interaction.channel.edit(overwrites=overwrites, reason=f"Ticket przejęty przez {interaction.user}")
+        except discord.HTTPException:
+            pass
 
         button.disabled = True
         cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
@@ -731,14 +737,18 @@ class TicketControlsView(discord.ui.View):
     @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
-            await interaction.response.send_message("❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
+            try:
+                await interaction.response.send_message("❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
+            except discord.HTTPException:
+                pass
             return
         if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
             return
 
         try:
-            await interaction.response.defer(ephemeral=False)
-        except discord.NotFound:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=False)
+        except (discord.NotFound, discord.HTTPException):
             return
 
         now = now_pl()
@@ -825,7 +835,7 @@ class TicketControlsView(discord.ui.View):
         await asyncio.sleep(5)
         try:
             await interaction.channel.delete(reason=f"Ticket zamknięty przez {interaction.user}")
-        except discord.HTTPException:
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
 
 
@@ -1143,7 +1153,10 @@ class MediaAppView(discord.ui.View):
                 await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_CLOSE', ?)", (interaction.channel.name,))
                 await conn.commit()
         await asyncio.sleep(3)
-        await interaction.channel.delete()
+        try:
+            await interaction.channel.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
 
 
 class MediaPanelView(discord.ui.View):
@@ -1631,29 +1644,32 @@ async def _flush_role_log(guild: discord.Guild, user_id: int):
 # ---------------- EVENTY ----------------
 @bot.event
 async def on_ready():
+    global _ready_once
     await db.init_db()
-    bot.add_view(VerifyView())
-    bot.add_view(TicketPanelView())
-    bot.add_view(TicketControlsView())
-    bot.add_view(MediaPanelView())
-    bot.add_view(MediaAppView())
+    if not _ready_once:
+        _ready_once = True
+        bot.add_view(VerifyView())
+        bot.add_view(TicketPanelView())
+        bot.add_view(TicketControlsView())
+        bot.add_view(MediaPanelView())
+        bot.add_view(MediaAppView())
 
-    try:
-        await bot.tree.sync()
-    except discord.HTTPException as exc:
-        print(f"[WARN] Błąd synchronizacji globalnej: {exc}")
-
-    for gid in (cfg.MAIN_GUILD_ID, cfg.MEDIA_GUILD_ID):
-        guild_obj = discord.Object(id=gid)
-        if bot.get_guild(gid) is None:
-            print(f"[WARN] Bot nie jest na serwerze guild={gid} — sprawdź ID i dodaj go przez OAuth2.")
-            continue
-        bot.tree.copy_global_to(guild=guild_obj)
         try:
-            await bot.tree.sync(guild=guild_obj)
-            print(f"[OK] Zsynchronizowano komendy dla guild={gid}")
-        except discord.Forbidden:
-            print(f"[WARN] Brak dostępu (403 Missing Access) do guild={gid}")
+            await bot.tree.sync()
+        except discord.HTTPException as exc:
+            print(f"[WARN] Błąd synchronizacji globalnej: {exc}")
+
+        for gid in (cfg.MAIN_GUILD_ID, cfg.MEDIA_GUILD_ID):
+            guild_obj = discord.Object(id=gid)
+            if bot.get_guild(gid) is None:
+                print(f"[WARN] Bot nie jest na serwerze guild={gid} — sprawdź ID i dodaj go przez OAuth2.")
+                continue
+            bot.tree.copy_global_to(guild=guild_obj)
+            try:
+                await bot.tree.sync(guild=guild_obj)
+                print(f"[OK] Zsynchronizowano komendy dla guild={gid}")
+            except discord.Forbidden:
+                print(f"[WARN] Brak dostępu (403 Missing Access) do guild={gid}")
 
     main_guild = bot.get_guild(cfg.MAIN_GUILD_ID)
     if main_guild:
@@ -2330,15 +2346,21 @@ async def on_message(message: discord.Message):
     now = now_pl()
     today_str = now.strftime("%Y-%m-%d")
     cur_ym = ym_key(now)
+    transcript_content = message.content.strip() or (
+        "[załącznik: " + ", ".join(a.filename for a in message.attachments) + "]"
+        if message.attachments
+        else ""
+    )
     async with _db_lock:
         async with await _open_db() as conn:
             cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (message.channel.id,))
             t_row = await cur.fetchone()
             if t_row and not t_row[0]:
-                await conn.execute(
-                    "INSERT INTO ticket_messages (channel_id, user_id, username, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (message.channel.id, message.author.id, str(message.author), message.content, now.strftime("%H:%M")),
-                )
+                if transcript_content:
+                    await conn.execute(
+                        "INSERT INTO ticket_messages (channel_id, user_id, username, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (message.channel.id, message.author.id, str(message.author), transcript_content, now.strftime("%H:%M")),
+                    )
                 if isinstance(message.author, discord.Member) and any(r.id in cfg.STAFF_TICKET_CLAIMERS for r in message.author.roles):
                     await conn.execute(
                         "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
@@ -2472,6 +2494,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
 
                 cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
                 cal[day_idx] = _day_state_from_pct(d_pct, cal[day_idx])
+                cal_s = json.dumps(cal)
 
                 rank_note = ""
                 if user_id == first_uid:
@@ -2506,13 +2529,13 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         msg = await ch.send(embed=embed)
                         await conn.execute(
                             "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
-                            (msg.id, json.dumps(cal), cur_ym, user_id),
+                            (msg.id, cal_s, cur_ym, user_id),
                         )
                 except discord.NotFound:
                     msg = await ch.send(embed=embed)
                     await conn.execute(
                         "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
-                        (msg.id, json.dumps(cal), cur_ym, user_id),
+                        (msg.id, cal_s, cur_ym, user_id),
                     )
 
             t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
