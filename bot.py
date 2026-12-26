@@ -1,5 +1,6 @@
 import asyncio
 import calendar as pycal
+from contextlib import asynccontextmanager
 import datetime
 import json
 import os
@@ -39,10 +40,14 @@ def _get_channel_lock(channel_id: int) -> asyncio.Lock:
     return lock
 
 
+@asynccontextmanager
 async def _open_db():
     conn = await db.aiosqlite.connect(db.DB_PATH, timeout=60.0)
-    await conn.execute("PRAGMA busy_timeout=60000;")
-    return conn
+    try:
+        await conn.execute("PRAGMA busy_timeout=60000;")
+        yield conn
+    finally:
+        await conn.close()
 
 
 def now_pl() -> datetime.datetime:
@@ -508,7 +513,7 @@ class BaseTicketModal(discord.ui.Modal):
         )
 
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute(
                     "INSERT OR REPLACE INTO tickets (channel_id, author_id, category_key, claimed_by, closed) VALUES (?, ?, ?, NULL, 0)",
                     (channel.id, interaction.user.id, self.cat_key),
@@ -656,7 +661,7 @@ class TicketControlsView(discord.ui.View):
             return
 
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 cur = await conn.execute(
                     "SELECT claimed_by, closed, author_id, category_key FROM tickets WHERE channel_id = ?",
                     (interaction.channel.id,),
@@ -756,7 +761,7 @@ class TicketControlsView(discord.ui.View):
         cur_ym = ym_key(now)
 
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 cur = await conn.execute(
                     "SELECT closed, author_id, category_key, claimed_by FROM tickets WHERE channel_id = ?",
                     (interaction.channel.id,),
@@ -940,7 +945,7 @@ class MediaAppModal(discord.ui.Modal, title="Podanie na rangę medialną"):
         msg = await ch.send(content=interaction.user.mention, embed=embed, view=MediaAppView())
 
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute(
                     """INSERT INTO media_applications
                        (user_id, channel_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info, status)
@@ -975,7 +980,7 @@ class MediaEditModal(discord.ui.Modal, title="Edytuj podanie na rangę medialną
             return
         await interaction.response.defer(ephemeral=True)
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 cur = await conn.execute(
                     "SELECT user_id, stage_index FROM media_applications WHERE channel_id = ?",
                     (interaction.channel.id,),
@@ -1024,7 +1029,7 @@ class MediaAppView(discord.ui.View):
         if not interaction.channel:
             return
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 cur = await conn.execute(
                     "SELECT user_id, message_id, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
                     (interaction.channel.id,),
@@ -1051,7 +1056,7 @@ class MediaAppView(discord.ui.View):
         lock = _get_channel_lock(interaction.channel.id)
         async with lock:
             async with _db_lock:
-                async with await _open_db() as conn:
+                async with _open_db() as conn:
                     cur = await conn.execute(
                         "SELECT user_id, message_id, stage_index, mc_nick, social_link, frequency, extra_info FROM media_applications WHERE channel_id = ?",
                         (interaction.channel.id,),
@@ -1148,7 +1153,7 @@ class MediaAppView(discord.ui.View):
             return
         await interaction.response.send_message("🔒 Zamykam podanie...")
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute("UPDATE media_applications SET status = 'CLOSED' WHERE channel_id = ?", (interaction.channel.id,))
                 await conn.execute("INSERT INTO media_changelog (event_type, detail) VALUES ('APP_CLOSE', ?)", (interaction.channel.name,))
                 await conn.commit()
@@ -1249,7 +1254,7 @@ async def _fetch_staff_stat_row(user_id: int):
     cur_ym = ym_key(now)
     total_days = days_in_month(now.year, now.month)
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             await conn.execute(
                 "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
                 (user_id, cur_ym, today_str),
@@ -1278,7 +1283,7 @@ async def _fetch_staff_stat_row(user_id: int):
 
 async def _get_staff_rank(user_id: int) -> tuple[int, int]:
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute("SELECT user_id FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
             rows = [r[0] for r in await cur.fetchall()]
     if user_id not in rows:
@@ -1336,7 +1341,7 @@ class StatyFieldValueModal(discord.ui.Modal):
 
         if self.field == "calendar":
             async with _db_lock:
-                async with await _open_db() as conn:
+                async with _open_db() as conn:
                     cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (target_id,))
                     row = await cur.fetchone()
                     cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
@@ -1369,7 +1374,7 @@ class StatyFieldValueModal(discord.ui.Modal):
             return
 
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute(
                     "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
                     (target_id, cur_ym, today_str),
@@ -1474,7 +1479,7 @@ class StatyEditorView(discord.ui.View):
         cur_ym = ym_key(now)
         day_idx = max(0, min(total_days - 1, (now.day - 1) + day_offset))
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (self.target.id,))
                 row = await cur.fetchone()
                 cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
@@ -1511,7 +1516,7 @@ class StatyEditorView(discord.ui.View):
     @discord.ui.button(label="Wyzeruj dzień", style=discord.ButtonStyle.secondary, row=3)
     async def reset_day(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute(
                     "UPDATE staff_stats SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0 WHERE user_id = ?",
                     (self.target.id,),
@@ -1524,7 +1529,7 @@ class StatyEditorView(discord.ui.View):
     @discord.ui.button(label="Wyzeruj pkt tyg.", style=discord.ButtonStyle.secondary, row=3)
     async def reset_week(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute("UPDATE staff_stats SET weekly_points = 0 WHERE user_id = ?", (self.target.id,))
                 await conn.commit()
         if interaction.guild:
@@ -1554,7 +1559,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
 
     now = now_pl()
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
             row = await cur.fetchone()
             ch = guild.get_channel(row[0]) if row and row[0] else None
@@ -1578,7 +1583,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
 
 async def remove_staff_stat_channel(member: discord.Member):
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
             row = await cur.fetchone()
             if row and row[0]:
@@ -2352,7 +2357,7 @@ async def on_message(message: discord.Message):
         else ""
     )
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (message.channel.id,))
             t_row = await cur.fetchone()
             if t_row and not t_row[0]:
@@ -2433,7 +2438,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
     day_idx = max(0, min(total_days - 1, now.day - 1))
 
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute(
                 """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
                    FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
@@ -2665,7 +2670,7 @@ async def media_changelog(interaction: discord.Interaction, wyczysc: bool = Fals
     await interaction.response.defer(ephemeral=True)
     now = now_pl()
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             embed_mc = await build_media_changelog_embed(conn, now)
             files_mc = build_asset_files(embed_mc, use_logo=True, use_banner=False)
             await ch_mc.send(embed=embed_mc, files=files_mc)
@@ -2689,7 +2694,7 @@ async def topka(interaction: discord.Interaction, ile: int = 3):
     if not isinstance(ch, discord.TextChannel):
         return
     async with _db_lock:
-        async with await _open_db() as conn:
+        async with _open_db() as conn:
             cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC LIMIT ?", (ile,))
             rows = await cur.fetchall()
             embed = build_top_embed(rows, ile)
@@ -2724,7 +2729,7 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
     now = now_pl()
     if miejsce is not None:
         async with _db_lock:
-            async with await _open_db() as conn:
+            async with _open_db() as conn:
                 await conn.execute(
                     "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
                     (admin.id, ym_key(now), now.strftime("%Y-%m-%d")),
