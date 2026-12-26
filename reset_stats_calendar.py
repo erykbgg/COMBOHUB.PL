@@ -29,10 +29,8 @@ async def main():
             except Exception:
                 old = []
 
-            if cal_ym and cal_ym != cur_ym:
-                cal = ["W"] * total_days
-            else:
-                cal = ["W"] * total_days
+            cal = ["W"] * total_days
+            if not cal_ym or cal_ym == cur_ym:
                 for i in range(min(len(old), total_days)):
                     if old[i] in ("G", "R", "O", "W"):
                         cal[i] = old[i]
@@ -47,7 +45,12 @@ async def main():
                 except ValueError:
                     pass
 
-            cal[day_idx] = "G" if d_pct >= 100 else ("O" if d_pct > 0 else "R")
+            if d_pct >= 100:
+                cal[day_idx] = "G"
+            elif d_pct > 0 and cal[day_idx] != "G":
+                cal[day_idx] = "O"
+            elif cal[day_idx] == "W":
+                cal[day_idx] = "R"
 
             await conn.execute(
                 """UPDATE staff_stats
@@ -60,7 +63,7 @@ async def main():
             )
 
         await conn.commit()
-    print(f"Zresetowano kalendarz dla {len(rows)} osób ({cur_ym}, dni: {total_days}, dziś: {now.day}/{total_days}).")
+    print(f"Zsynchronizowano kalendarz dla {len(rows)} osób ({cur_ym}, dni: {total_days}, dziś: {now.day}/{total_days}).")
 
 
 if __name__ == "__main__":
