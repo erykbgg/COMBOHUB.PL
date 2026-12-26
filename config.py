@@ -122,7 +122,7 @@ class StaffPointRules:
     msg_norm_pct: int = 2
     msg_points: int = 4
     close_norm_pct: int = 6
-    close_points: int = 6
+    close_points: int = 10
 
 
 RULES = StaffPointRules()
