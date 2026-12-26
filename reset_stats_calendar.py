@@ -1,7 +1,4 @@
-import asyncio
-import calendar as pycal
-import datetime
-import json
+```python
 from zoneinfo import ZoneInfo
 import aiosqlite
 
@@ -9,92 +6,94 @@ DB_PATH = "combohub.db"
 PL_TZ = ZoneInfo("Europe/Warsaw")
 
 
-def _ym_key(dt: datetime.datetime | datetime.date) -> str:
-    return f"{dt.year:04d}-{dt.month:02d}"
+async def _ensure_column(conn: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
+    cur = await conn.execute(f"PRAGMA table_info({table})")
+    cols = {row[1] for row in await cur.fetchall()}
+    if column not in cols:
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
-def _normalize_calendar(cal_json: str | None, total_days: int, day_of_month: int) -> list[str]:
-    try:
-        raw = json.loads(cal_json or "[]")
-    except Exception:
-        raw = []
-    if not isinstance(raw, list):
-        raw = []
-    cal: list[str] = []
-    for i in range(total_days):
-        val = raw[i] if i < len(raw) else None
-        if val in ("G", "R", "O", "W"):
-            cal.append(val)
-        else:
-            cal.append("W" if (i + 1) > day_of_month else "O")
-    return cal
-
-
-def _day_state_during_day(d_pct: int, current_state: str = "O") -> str:
-    if d_pct >= 100 or current_state == "G":
-        return "G"
-    return "O"
-
-
-def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
-    if d_pct >= 100 or current_state == "G":
-        return "G"
-    return "R"
-
-
-async def main(reset_message_ids: bool = False):
-    now = datetime.datetime.now(PL_TZ)
-    today_str = now.strftime("%Y-%m-%d")
-    cur_ym = _ym_key(now)
-    total_days = pycal.monthrange(now.year, now.month)[1]
-    day_idx = max(0, min(total_days - 1, now.day - 1))
-
+async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH, timeout=60.0) as conn:
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
         await conn.execute("PRAGMA busy_timeout=60000;")
-        cur = await conn.execute(
-            "SELECT user_id, daily_norm_pct, calendar_json, calendar_ym, last_reset_date FROM staff_stats"
-        )
-        rows = await cur.fetchall()
 
-        for uid, d_pct, cal_json, cal_ym, last_reset in rows:
-            month_changed = bool(cal_ym and cal_ym != cur_ym)
-            cal = ["O" if i < now.day else "W" for i in range(total_days)] if month_changed else _normalize_calendar(cal_json, total_days, now.day)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS guild_counters (
+                guild_id INTEGER PRIMARY KEY,
+                join_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS staff_stats (
+                user_id INTEGER PRIMARY KEY,
+                channel_id INTEGER,
+                message_id INTEGER,
+                daily_msgs INTEGER NOT NULL DEFAULT 0,
+                daily_closed INTEGER NOT NULL DEFAULT 0,
+                daily_norm_pct INTEGER NOT NULL DEFAULT 0,
+                weekly_points INTEGER NOT NULL DEFAULT 0,
+                calendar_json TEXT NOT NULL DEFAULT '[]',
+                calendar_ym TEXT NOT NULL DEFAULT '',
+                last_reset_date TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS top_board (
+                guild_id INTEGER PRIMARY KEY,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER,
+                limit_count INTEGER NOT NULL DEFAULT 3
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS tickets (
+                channel_id INTEGER PRIMARY KEY,
+                author_id INTEGER NOT NULL,
+                category_key TEXT NOT NULL,
+                claimed_by INTEGER,
+                closed INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS ticket_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS media_applications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER,
+                stage_index INTEGER NOT NULL DEFAULT 0,
+                claimed_by INTEGER,
+                mc_nick TEXT NOT NULL,
+                social_link TEXT NOT NULL,
+                frequency TEXT NOT NULL,
+                extra_info TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'OPEN'
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS media_changelog (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                detail TEXT NOT NULL
+            )
+        """)
 
-            day_changed = bool(last_reset and last_reset != today_str)
-            if day_changed and not month_changed:
-                try:
-                    prev_date = datetime.date.fromisoformat(last_reset)
-                    if _ym_key(prev_date) == cur_ym:
-                        prev_idx = max(0, min(total_days - 1, prev_date.day - 1))
-                        cal[prev_idx] = _day_state_at_midnight(d_pct, cal[prev_idx])
-                except ValueError:
-                    pass
-
-            if day_changed or month_changed:
-                cal[day_idx] = "O"
-                await conn.execute(
-                    """UPDATE staff_stats
-                       SET daily_msgs = 0, daily_closed = 0, daily_norm_pct = 0,
-                           calendar_json = ?, calendar_ym = ?, last_reset_date = ?
-                       WHERE user_id = ?""",
-                    (json.dumps(cal), cur_ym, today_str, uid),
-                )
-            else:
-                cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
-                await conn.execute(
-                    """UPDATE staff_stats
-                       SET calendar_json = ?, calendar_ym = ?, last_reset_date = ?
-                       WHERE user_id = ?""",
-                    (json.dumps(cal), cur_ym, today_str, uid),
-                )
-
-            if reset_message_ids:
-                await conn.execute("UPDATE staff_stats SET message_id = NULL WHERE user_id = ?", (uid,))
-
+        await _ensure_column(conn, "staff_stats", "calendar_ym", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "media_applications", "message_id", "INTEGER")
+        await _ensure_column(conn, "media_applications", "claimed_by", "INTEGER")
+        await _ensure_column(conn, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
         await conn.commit()
-
-    print(f"Zsynchronizowano kalendarz dla {len(rows)} osób ({cur_ym}, dni: {total_days}, dziś: {now.day}/{total_days}).")
-
-
-if __name__ == "__main__":
-    asyncio.run(main(reset_message_ids=False))
+```[cite: 2]
