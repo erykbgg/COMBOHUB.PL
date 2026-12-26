@@ -3,11 +3,11 @@ import aiosqlite
 DB_PATH = "combohub.db"
 
 
-async def _ensure_column(db: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
-    cur = await db.execute(f"PRAGMA table_info({table})")
+async def _ensure_column(conn: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
+    cur = await conn.execute(f"PRAGMA table_info({table})")
     cols = {row[1] for row in await cur.fetchall()}
     if column not in cols:
-        await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
 async def init_db():
