@@ -266,29 +266,30 @@ def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
 
 
 def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> str:
-    """Renderuje czytelny kalendarz podzielony na paski po 7 dni z oznaczeniem dzisiaj."""
+    """Kolumny po 7 dni z wyraźnymi odstępami i oznaczeniem DZIŚ."""
     mapping = {"G": "🟩", "R": "🟥", "O": "🟧", "W": "⬜"}
     rows: list[str] = []
     week_num = 1
     for start in range(0, total_days, 7):
         end = min(start + 7, total_days)
-        chunk = []
+        cells: list[str] = []
         has_today = False
         for day_num in range(start + 1, end + 1):
             idx = day_num - 1
             state = cal[idx] if idx < len(cal) and cal[idx] in mapping else ("W" if day_num > day_of_month else "O")
+            icon = mapping[state]
             if day_num == day_of_month:
                 has_today = True
-            chunk.append(mapping[state])
-        range_lbl = f"`{start + 1:02d}-{end:02d}`"
-        today_mark = " ◀ **DZIŚ**" if has_today else ""
-        rows.append(f"**T{week_num}** {range_lbl} {''.join(chunk)}{today_mark}")
+                cells.append(f"[{icon}]")
+            else:
+                cells.append(icon)
+        today_tag = "  ◀ **DZIŚ**" if has_today else ""
+        rows.append(f"`T{week_num}`  {' '.join(cells)}{today_tag}")
         week_num += 1
-    grid = "\n".join(rows)
     return (
         f"📦 **Dzień: `{day_of_month}/{total_days}`**\n"
-        f"{grid}\n"
-        f"-# 🟩 norma ≥100% • 🟧 dziś w toku • 🟥 brak normy • ⬜ przyszłe dni"
+        + "\n".join(rows)
+        + "\n-# 🟩 norma ≥100% • 🟧 dziś w toku • 🟥 brak normy • ⬜ przyszłe dni • [ ] = dzisiaj"
     )
 
 
@@ -966,6 +967,7 @@ class TicketControlsView(discord.ui.View):
                 await conn.commit()
 
         _last_stat_hash.pop(interaction.user.id, None)
+        _last_top_hash.pop(interaction.guild.id, None)
         for item in self.children:
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
@@ -976,7 +978,7 @@ class TicketControlsView(discord.ui.View):
                 pass
 
         await _safe_followup(interaction, "🔒 Ticket zamknie się za 5 sekund...", ephemeral=False)
-        asyncio.create_task(_run_sync_once())
+        asyncio.create_task(_sync_guild_stats_and_top(interaction.guild, run_day_rollover=False))
 
         cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
         counts_txt = "\n".join(f"• {u}: {c}" for u, c in counts) or "Brak"
@@ -1531,7 +1533,7 @@ class StatyFieldValueModal(discord.ui.Modal):
                     if ":" in up:
                         d_s, st_s = [x.strip() for x in up.split(":", 1)]
                         if not d_s.isdigit() or st_s not in {"G", "R", "O", "W"}:
-                            await _safe_reply(interaction, "❌ Format: `dzien:stan` (np. `26:G`).", ephemeral=True)
+                            await _safe_reply(interaction, "❌ Format: `dzien:stan` (np. `27:G`).", ephemeral=True)
                             return
                         cal[max(0, min(total_days - 1, int(d_s) - 1))] = st_s
                     elif len(up) == total_days and set(up) <= {"G", "R", "O", "W"}:
@@ -1545,6 +1547,7 @@ class StatyFieldValueModal(discord.ui.Modal):
                     )
                     await conn.commit()
             _last_stat_hash.pop(target_id, None)
+            _last_top_hash.pop(interaction.guild.id if interaction.guild else 0, None)
             if interaction.guild:
                 await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
             await self.panel_view.refresh_panel(interaction)
@@ -1600,6 +1603,7 @@ class StatyFieldValueModal(discord.ui.Modal):
 
         _last_stat_hash.pop(target_id, None)
         if interaction.guild:
+            _last_top_hash.pop(interaction.guild.id, None)
             await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.panel_view.refresh_panel(interaction)
 
@@ -1635,7 +1639,7 @@ class StatyActionSelect(discord.ui.Select):
             "daily_norm_pct": ("Norma % dzisiaj", str(data["daily_norm_pct"])),
             "weekly_points": ("Punkty tygodniowe", str(data["weekly_points"])),
             "rank": ("Miejsce w topce (1, 2, 3...)", str(rank)),
-            "calendar": (f"Kalendarz (26:G lub {total_days} znaków)", f"{now.day}:{data['calendar'][day_idx]}"),
+            "calendar": (f"Kalendarz (27:G lub {total_days} znaków)", f"{now.day}:{data['calendar'][day_idx]}"),
         }
         lbl, default_val = labels[field]
         if mode == "add":
@@ -1673,6 +1677,7 @@ class StatyEditorView(discord.ui.View):
                 await conn.commit()
         _last_stat_hash.pop(self.target.id, None)
         if interaction.guild:
+            _last_top_hash.pop(interaction.guild.id, None)
             await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
@@ -1707,6 +1712,7 @@ class StatyEditorView(discord.ui.View):
                 await conn.commit()
         _last_stat_hash.pop(self.target.id, None)
         if interaction.guild:
+            _last_top_hash.pop(interaction.guild.id, None)
             await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
@@ -1718,6 +1724,7 @@ class StatyEditorView(discord.ui.View):
                 await conn.commit()
         _last_stat_hash.pop(self.target.id, None)
         if interaction.guild:
+            _last_top_hash.pop(interaction.guild.id, None)
             await _sync_guild_stats_and_top(interaction.guild, run_day_rollover=False)
         await self.refresh_panel(interaction)
 
@@ -1731,6 +1738,49 @@ class StatyEditorView(discord.ui.View):
 
 
 # ---------------- STATYSTYKI ADMINISTRACJI ----------------
+async def _send_initial_staff_stat_embed(guild: discord.Guild, member: discord.Member, ch: discord.TextChannel):
+    now = now_pl()
+    today_str = now.strftime("%Y-%m-%d")
+    cur_ym = ym_key(now)
+    total_days = days_in_month(now.year, now.month)
+    day_idx = max(0, min(total_days - 1, now.day - 1))
+
+    async with _db_lock:
+        async with _open_db() as conn:
+            await conn.execute(
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                (member.id, cur_ym, today_str),
+            )
+            cur = await conn.execute(
+                """SELECT daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym
+                   FROM staff_stats WHERE user_id = ?""",
+                (member.id,),
+            )
+            row = await cur.fetchone()
+            d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym = row or (0, 0, 0, 0, None, cur_ym)
+            cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
+            cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
+
+            rank_cur = await conn.execute("SELECT user_id FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
+            order_ids = [r[0] for r in await rank_cur.fetchall()]
+            rank_pos = order_ids.index(member.id) + 1 if member.id in order_ids else len(order_ids) + 1
+
+            embed = build_stat_embed(
+                member, d_msgs, d_closed, d_pct, w_pts,
+                str(rank_pos), "", cal, now.day, total_days,
+            )
+            files = build_asset_files(embed, use_logo=False, use_banner=False)
+            msg = await ch.send(embed=embed, files=files)
+            _last_stat_hash[member.id] = _embed_signature(embed)
+            await conn.execute(
+                """UPDATE staff_stats
+                   SET channel_id = ?, message_id = ?, calendar_json = ?, calendar_ym = ?, last_reset_date = ?
+                   WHERE user_id = ?""",
+                (ch.id, msg.id, json.dumps(cal), cur_ym, today_str, member.id),
+            )
+            await conn.commit()
+
+
 async def ensure_staff_stat_channel(member: discord.Member):
     guild = member.guild
     cat = guild.get_channel(cfg.CAT_ADMIN_STATS)
@@ -1745,6 +1795,7 @@ async def ensure_staff_stat_channel(member: discord.Member):
             overwrites[role] = discord.PermissionOverwrite(view_channel=True, read_message_history=True)
 
     now = now_pl()
+    created_new = False
     async with _db_lock:
         async with _open_db() as conn:
             cur = await conn.execute("SELECT channel_id FROM staff_stats WHERE user_id = ?", (member.id,))
@@ -1765,6 +1816,10 @@ async def ensure_staff_stat_channel(member: discord.Member):
                     (ch.id, member.id),
                 )
                 await conn.commit()
+                created_new = True
+
+    if created_new and isinstance(ch, discord.TextChannel):
+        await _send_initial_staff_stat_embed(guild, member, ch)
     return ch
 
 
@@ -1783,12 +1838,32 @@ async def remove_staff_stat_channel(member: discord.Member):
             await conn.execute("DELETE FROM staff_stats WHERE user_id = ?", (member.id,))
             await conn.commit()
     _last_stat_hash.pop(member.id, None)
+    _last_top_hash.pop(member.guild.id, None)
+    await _sync_guild_stats_and_top(member.guild, run_day_rollover=False)
 
 
 async def sync_all_staff_stat_channels(guild: discord.Guild) -> int:
     staff_role = guild.get_role(cfg.ROLE_STAFF_MAIN)
     if not staff_role:
         return 0
+    staff_ids = {m.id for m in staff_role.members if not m.bot}
+    async with _db_lock:
+        async with _open_db() as conn:
+            cur = await conn.execute("SELECT user_id, channel_id FROM staff_stats")
+            rows = list(await cur.fetchall())
+            for uid, ch_id in rows:
+                if uid not in staff_ids:
+                    if ch_id:
+                        ch = guild.get_channel(ch_id)
+                        if isinstance(ch, discord.TextChannel):
+                            try:
+                                await ch.delete(reason="Brak rangi Administracja serwera")
+                            except discord.HTTPException:
+                                pass
+                    await conn.execute("DELETE FROM staff_stats WHERE user_id = ?", (uid,))
+                    _last_stat_hash.pop(uid, None)
+            await conn.commit()
+
     created = 0
     for member in staff_role.members:
         if member.bot:
@@ -1880,6 +1955,8 @@ async def on_ready():
     if not sync_loop.is_running():
         sync_loop.change_interval(minutes=max(1, cfg.SYNC_INTERVAL_MINUTES))
         sync_loop.start()
+    if not weekly_reset_loop.is_running():
+        weekly_reset_loop.start()
     print(f"Zalogowano jako {bot.user} (CLIENT_ID={cfg.CLIENT_ID})")
 
 
@@ -2096,318 +2173,10 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     has_staff = cfg.ROLE_STAFF_MAIN in after_ids
     if not had_staff and has_staff:
         await ensure_staff_stat_channel(after)
+        _last_top_hash.pop(after.guild.id, None)
+        await _sync_guild_stats_and_top(after.guild, run_day_rollover=False)
     elif had_staff and not has_staff:
         await remove_staff_stat_channel(after)
-
-
-@bot.event
-async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if member.guild.id != cfg.MAIN_GUILD_ID or member.bot:
-        return
-    if before.channel is None and after.channel is not None:
-        embed = discord.Embed(
-            title="🔊 Dołączono do kanału głosowego",
-            description=f"**Użytkownik:** {member.mention} (`{member.id}`)\n**Kanał:** {after.channel.mention}",
-            color=discord.Color.green(),
-            timestamp=now_pl(),
-        )
-        await send_general_log(member.guild, embed, avatar_user=member)
-    elif before.channel is not None and after.channel is None:
-        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_disconnect, member.id)
-        actor = entry.user if entry else None
-        desc = f"**Użytkownik:** {member.mention} (`{member.id}`)\n**Z kanału:** {before.channel.mention}"
-        if actor:
-            desc += f"\n**Rozłączył:** {actor.mention}"
-        if entry and entry.reason:
-            desc += f"\n**Powód:** `{entry.reason}`"
-        embed = discord.Embed(title="🔇 Opuszczono kanał głosowy", description=desc, color=discord.Color.dark_grey(), timestamp=now_pl())
-        await send_general_log(member.guild, embed, avatar_user=member)
-    elif before.channel != after.channel and before.channel and after.channel:
-        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_move, member.id)
-        actor = entry.user if entry else None
-        desc = (
-            f"**Kogo przeniesiono:** {member.mention} (`{member.id}`)\n"
-            f"**Z kanału:** {before.channel.mention} (`{before.channel.id}`)\n"
-            f"**Na kanał:** {after.channel.mention} (`{after.channel.id}`)\n"
-            f"**Kto przeniósł:** {actor.mention if actor else 'samodzielnie / nieznany'}"
-        )
-        if entry and entry.reason:
-            desc += f"\n**Powód:** `{entry.reason}`"
-        embed = discord.Embed(title="🔀 Przeniesiono na kanale głosowym", description=desc, color=discord.Color.blurple(), timestamp=now_pl())
-        if actor:
-            embed.set_author(name=f"Przeniósł: {actor.display_name}", icon_url=actor.display_avatar.url)
-        await send_general_log(member.guild, embed, avatar_user=member)
-    elif before.mute != after.mute or before.deaf != after.deaf:
-        entry = await _find_audit_entry(member.guild, discord.AuditLogAction.member_update, member.id)
-        actor = entry.user if entry else None
-        embed = discord.Embed(
-            title="🎙️ Zmiana stanu głosowego (server mute/deaf)",
-            description=(
-                f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
-                f"**Kto zmienił:** {actor.mention if actor else 'nieznany'}\n"
-                f"**Mute:** `{before.mute}` → `{after.mute}`\n"
-                f"**Deaf:** `{before.deaf}` → `{after.deaf}`"
-                + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-            ),
-            color=discord.Color.orange(),
-            timestamp=now_pl(),
-        )
-        await send_general_log(member.guild, embed, avatar_user=member)
-
-
-@bot.event
-async def on_guild_channel_create(channel: discord.abc.GuildChannel):
-    if channel.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(channel.guild, discord.AuditLogAction.channel_create, channel.id)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="➕ Utworzono kanał",
-        description=(
-            f"**Kanał:** {channel.mention} (`{channel.name}`, `{channel.id}`)\n"
-            f"**Typ:** `{type(channel).__name__}`\n"
-            f"**Utworzył:** {actor.mention if actor else 'nieznany'}"
-            + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-        ),
-        color=discord.Color.green(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(channel.guild, embed)
-
-
-@bot.event
-async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
-    if channel.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="➖ Usunięto kanał",
-        description=(
-            f"**Nazwa:** `#{channel.name}` (`{channel.id}`)\n"
-            f"**Typ:** `{type(channel).__name__}`\n"
-            f"**Usunął:** {actor.mention if actor else 'nieznany'}"
-            + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-        ),
-        color=discord.Color.red(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(channel.guild, embed)
-
-
-@bot.event
-async def on_guild_channel_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
-    if after.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    diffs: list[str] = []
-    if before.name != after.name:
-        diffs.append(f"**Nazwa:** `{before.name}` → `{after.name}`")
-    if getattr(before, "topic", None) != getattr(after, "topic", None):
-        diffs.append("**Temat kanału:** zmieniono")
-    if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
-        diffs.append(f"**Slowmode:** `{getattr(before, 'slowmode_delay', 0)}s` → `{getattr(after, 'slowmode_delay', 0)}s`")
-    if getattr(before, "nsfw", None) != getattr(after, "nsfw", None):
-        diffs.append(f"**NSFW:** `{getattr(before, 'nsfw', False)}` → `{getattr(after, 'nsfw', False)}`")
-
-    ow_changes = _summarize_overwrites(before, after)
-    if not diffs and not ow_changes:
-        return
-
-    entry = (
-        await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_update, after.id)
-        or await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_create, after.id)
-        or await _find_audit_entry(after.guild, discord.AuditLogAction.overwrite_delete, after.id)
-        or await _find_audit_entry(after.guild, discord.AuditLogAction.channel_update, after.id)
-    )
-    actor = entry.user if entry else None
-    desc = f"**Kanał:** {after.mention} (`{after.id}`)\n**Zmienił:** {actor.mention if actor else 'nieznany'}"
-    if entry and entry.reason:
-        desc += f"\n**Powód:** `{entry.reason}`"
-    if diffs:
-        desc += "\n" + "\n".join(diffs)
-    if ow_changes:
-        desc += "\n**Uprawnienia kanału:**\n" + "\n".join(ow_changes)
-
-    title = "🔐 Zmiana uprawnień kanału" if ow_changes and not diffs else "⚙️ Zmiana ustawień kanału"
-    embed = discord.Embed(title=title, description=desc[:4000], color=discord.Color.blurple(), timestamp=now_pl())
-    if actor:
-        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(after.guild, embed)
-
-
-@bot.event
-async def on_guild_role_create(role: discord.Role):
-    if role.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(role.guild, discord.AuditLogAction.role_create, role.id)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="🆕 Utworzono rolę",
-        description=f"**Rola:** {role.mention} (`{role.name}`, `{role.id}`)\n**Utworzył:** {actor.mention if actor else 'nieznany'}",
-        color=discord.Color.green(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(role.guild, embed)
-
-
-@bot.event
-async def on_guild_role_delete(role: discord.Role):
-    if role.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(role.guild, discord.AuditLogAction.role_delete, role.id)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="🗑️ Usunięto rolę",
-        description=f"**Nazwa:** `{role.name}` (`{role.id}`)\n**Usunął:** {actor.mention if actor else 'nieznany'}",
-        color=discord.Color.red(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(role.guild, embed)
-
-
-@bot.event
-async def on_guild_role_update(before: discord.Role, after: discord.Role):
-    if after.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    diffs: list[str] = []
-    if before.name != after.name:
-        diffs.append(f"**Nazwa:** `{before.name}` → `{after.name}`")
-    if before.color != after.color:
-        diffs.append(f"**Kolor:** `{before.color}` → `{after.color}`")
-    if before.hoist != after.hoist:
-        diffs.append(f"**Wyświetlanie osobno:** `{before.hoist}` → `{after.hoist}`")
-    if before.mentionable != after.mentionable:
-        diffs.append(f"**Wzmiankowanie:** `{before.mentionable}` → `{after.mentionable}`")
-
-    perm_diffs: list[str] = []
-    if before.permissions != after.permissions:
-        perm_diffs = _permission_diff_lines(before.permissions, after.permissions)
-        diffs.append(f"**Uprawnienia roli:** zmieniono ({len(perm_diffs)})")
-
-    if not diffs:
-        return
-    entry = await _find_audit_entry(after.guild, discord.AuditLogAction.role_update, after.id)
-    actor = entry.user if entry else None
-    desc = (
-        f"**Rola:** {after.mention} (`{after.name}`, `{after.id}`)\n"
-        f"**Zmienił:** {actor.mention if actor else 'nieznany'}\n"
-        + "\n".join(diffs)
-    )
-    if perm_diffs:
-        desc += "\n**Szczegóły uprawnień:**\n" + "\n".join(perm_diffs[:15])
-    embed = discord.Embed(
-        title="🛡️ Zmieniono rolę / uprawnienia",
-        description=desc[:4000],
-        color=discord.Color.blurple(),
-        timestamp=now_pl(),
-    )
-    if actor:
-        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(after.guild, embed)
-
-
-@bot.event
-async def on_guild_update(before: discord.Guild, after: discord.Guild):
-    if after.id != cfg.MAIN_GUILD_ID:
-        return
-    diffs: list[str] = []
-    if before.name != after.name:
-        diffs.append(f"**Nazwa:** `{before.name}` → `{after.name}`")
-    if before.verification_level != after.verification_level:
-        diffs.append(f"**Weryfikacja:** `{before.verification_level}` → `{after.verification_level}`")
-    if before.afk_channel != after.afk_channel:
-        diffs.append(f"**Kanał AFK:** `{before.afk_channel}` → `{after.afk_channel}`")
-    if before.afk_timeout != after.afk_timeout:
-        diffs.append(f"**Czas AFK:** `{before.afk_timeout}s` → `{after.afk_timeout}s`")
-    if before.default_notifications != after.default_notifications:
-        diffs.append(f"**Powiadomienia:** `{before.default_notifications}` → `{after.default_notifications}`")
-    if before.explicit_content_filter != after.explicit_content_filter:
-        diffs.append(f"**Filtr treści:** `{before.explicit_content_filter}` → `{after.explicit_content_filter}`")
-    if before.icon != after.icon:
-        diffs.append("**Ikona serwera:** zmieniono")
-    if before.banner != after.banner:
-        diffs.append("**Baner serwera:** zmieniono")
-    if before.splash != after.splash:
-        diffs.append("**Zaproszenie (splash):** zmieniono")
-    if not diffs:
-        return
-    entry = await _find_audit_entry(after, discord.AuditLogAction.guild_update, None)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="🏛️ Zmiana profilu / ustawień serwera",
-        description=f"**Zmienił:** {actor.mention if actor else 'nieznany'}\n" + "\n".join(diffs),
-        color=discord.Color.gold(),
-        timestamp=now_pl(),
-    )
-    if actor:
-        embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(after, embed)
-
-
-@bot.event
-async def on_invite_create(invite: discord.Invite):
-    if not invite.guild or invite.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    inviter = invite.inviter
-    embed = discord.Embed(
-        title="🔗 Utworzono zaproszenie",
-        description=(
-            f"**Kod:** `{invite.code}`\n"
-            f"**Kanał:** {invite.channel.mention if invite.channel else 'brak'}\n"
-            f"**Utworzył:** {inviter.mention if inviter else 'nieznany'}\n"
-            f"**Max użyć:** `{invite.max_uses or '∞'}` • **Wygasa:** `{invite.max_age or 'nigdy'}s`"
-        ),
-        color=discord.Color.teal(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(invite.guild, embed, avatar_user=inviter)
-
-
-@bot.event
-async def on_invite_delete(invite: discord.Invite):
-    if not invite.guild or invite.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(invite.guild, discord.AuditLogAction.invite_delete, None)
-    actor = entry.user if entry else None
-    embed = discord.Embed(
-        title="❌ Usunięto zaproszenie",
-        description=(
-            f"**Kod:** `{invite.code}`\n"
-            f"**Kanał:** {invite.channel.mention if invite.channel else 'brak'}\n"
-            f"**Usunął:** {actor.mention if actor else 'nieznany'}"
-        ),
-        color=discord.Color.dark_grey(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(invite.guild, embed)
-
-
-@bot.event
-async def on_guild_soundboard_sound_create(sound):
-    guild = getattr(sound, "guild", None)
-    if not guild or guild.id != cfg.MAIN_GUILD_ID:
-        return
-    embed = discord.Embed(
-        title="🔊 Dodano dźwięk do panelu dźwięków",
-        description=f"**Nazwa:** `{getattr(sound, 'name', sound)}` (`{getattr(sound, 'id', '')}`)",
-        color=discord.Color.green(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(guild, embed)
-
-
-@bot.event
-async def on_guild_soundboard_sound_delete(sound):
-    guild = getattr(sound, "guild", None)
-    if not guild or guild.id != cfg.MAIN_GUILD_ID:
-        return
-    embed = discord.Embed(
-        title="🔇 Usunięto dźwięk z panelu dźwięków",
-        description=f"**Nazwa:** `{getattr(sound, 'name', sound)}` (`{getattr(sound, 'id', '')}`)",
-        color=discord.Color.red(),
-        timestamp=now_pl(),
-    )
-    await send_general_log(guild, embed)
 
 
 @bot.event
@@ -2453,7 +2222,7 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # Na kanale zdjęć (1586691735948501033) nie usuwamy zdjęć/GIF-ów i nie dajemy mute za linki do GIF-ów / obrazy
+        # Na kanale zdjęć (1586691735948501033) nie usuwamy zdjęć/GIF-ów i nie dajemy mute za linki/obrazy
         if not is_photo_channel:
             if any(d in content_lower for d in cfg.BANNED_DOMAINS):
                 try:
@@ -2597,6 +2366,7 @@ async def on_message(message: discord.Message):
                         (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, cur_ym, today_str, message.author.id),
                     )
                     _last_stat_hash.pop(message.author.id, None)
+                    _last_top_hash.pop(message.guild.id, None)
                 await conn.commit()
 
     await bot.process_commands(message)
@@ -2697,13 +2467,16 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
     total_days = days_in_month(now.year, now.month)
     day_idx = max(0, min(total_days - 1, now.day - 1))
 
+    staff_role = guild.get_role(cfg.ROLE_STAFF_MAIN)
+    staff_ids = {m.id for m in staff_role.members if not m.bot} if staff_role else set()
+
     async with _db_lock:
         async with _open_db() as conn:
             cur = await conn.execute(
                 """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
                    FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
             )
-            rows = list(await cur.fetchall())
+            rows = [r for r in await cur.fetchall() if r[0] in staff_ids]
 
             if run_day_rollover:
                 for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset) in enumerate(rows):
@@ -2741,7 +2514,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str)
 
                 # Reset całej topki i punktów w niedzielę o 23:59 (Europe/Warsaw)
-                if now.weekday() == 6 and now.hour == 23 and now.minute == 59 and _last_weekly_reset_date != today_str:
+                if now.weekday() == 6 and (now.hour, now.minute) >= (23, 59) and _last_weekly_reset_date != today_str:
                     _last_weekly_reset_date = today_str
                     await conn.execute("UPDATE staff_stats SET weekly_points = 0")
                     rows = [(r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8], r[9]) for r in rows]
@@ -2798,7 +2571,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
                         (new_msg_id, cal_s, cur_ym, user_id),
                     )
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.2)
 
             t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
             t_row = await t_cur.fetchone()
@@ -2855,7 +2628,52 @@ async def sync_loop():
     await _run_sync_once()
 
 
+@tasks.loop(seconds=30)
+async def weekly_reset_loop():
+    global _last_weekly_reset_date
+    now = now_pl()
+    today_str = now.strftime("%Y-%m-%d")
+    if now.weekday() == 6 and (now.hour, now.minute) >= (23, 59) and _last_weekly_reset_date != today_str:
+        _last_weekly_reset_date = today_str
+        async with _db_lock:
+            async with _open_db() as conn:
+                await conn.execute("UPDATE staff_stats SET weekly_points = 0")
+                await conn.commit()
+        _last_stat_hash.clear()
+        _last_top_hash.clear()
+        guild = bot.get_guild(cfg.MAIN_GUILD_ID)
+        if guild:
+            await _sync_guild_stats_and_top(guild, run_day_rollover=False)
+        print(f"[OK] Reset tygodniowy topki i punktów (Niedziela 23:59, {today_str}).")
+
+
 # ---------------- KOMENDY SLASH ----------------
+@bot.tree.command(name="usun", description="Usuwa podaną liczbę ostatnich wiadomości na tym kanale")
+@app_commands.describe(ilosc="Ile ostatnich wiadomości usunąć (1-100)")
+async def usun(interaction: discord.Interaction, ilosc: int):
+    if not isinstance(interaction.channel, discord.TextChannel) or not interaction.guild:
+        await _safe_reply(interaction, "❌ Tej komendy można użyć tylko na kanale tekstowym.", ephemeral=True)
+        return
+    if not isinstance(interaction.user, discord.Member) or not (
+        interaction.user.guild_permissions.manage_messages
+        or any(r.id in cfg.STAFF_STAT_VIEWERS for r in interaction.user.roles)
+    ):
+        await _safe_reply(interaction, "❌ Brak uprawnień do usuwania wiadomości.", ephemeral=True)
+        return
+    if ilosc < 1 or ilosc > 100:
+        await _safe_reply(interaction, "❌ Podaj liczbę z zakresu **1–100**.", ephemeral=True)
+        return
+    if not await _safe_defer(interaction, ephemeral=True):
+        return
+    try:
+        deleted = await interaction.channel.purge(limit=ilosc)
+        await _safe_followup(interaction, f"🗑️ Usunięto **{len(deleted)}** ostatnich wiadomości.", ephemeral=True)
+    except discord.Forbidden:
+        await _safe_followup(interaction, "❌ Bot nie ma uprawnień `Manage Messages` na tym kanale.", ephemeral=True)
+    except discord.HTTPException as exc:
+        await _safe_followup(interaction, f"❌ Błąd podczas usuwania: `{exc.status}`.", ephemeral=True)
+
+
 @bot.tree.command(name="panel", description="Wysyła panel (weryfikacja / tickety / media)")
 @app_commands.describe(typ="weryfikacja, tickety lub media")
 async def panel(interaction: discord.Interaction, typ: str):
