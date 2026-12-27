@@ -1,6 +1,8 @@
+from zoneinfo import ZoneInfo
 import aiosqlite
 
 DB_PATH = "combohub.db"
+PL_TZ = ZoneInfo("Europe/Warsaw")
 
 
 async def _ensure_column(conn: aiosqlite.Connection, table: str, column: str, ddl: str) -> None:
@@ -10,7 +12,7 @@ async def _ensure_column(conn: aiosqlite.Connection, table: str, column: str, dd
         await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
-async def init_db():
+async def init_db() -> None:
     async with aiosqlite.connect(DB_PATH, timeout=60.0) as conn:
         await conn.execute("PRAGMA journal_mode=WAL;")
         await conn.execute("PRAGMA synchronous=NORMAL;")
