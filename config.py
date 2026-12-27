@@ -50,6 +50,10 @@ CH_TICKET_PANEL = 1583133767160299693
 CH_TOP_ADMIN = 1583253531371249774
 CH_LOGS_GENERAL = 1585246921344290918
 CH_LOGS_TICKET = 1585247152291192853
+CH_PHOTOS = _env_int("CH_PHOTOS", 1586691735948501033)
+
+# Kanały zwolnione z usuwania zdjęć/GIF-ów i auto-mute za obrazy
+IMAGE_EXEMPT_CHANNELS = {CH_PHOTOS}
 
 LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "false").lower() in ("1", "true", "yes", "tak")
 LOG_AUDIT_STREAM = os.getenv("LOG_AUDIT_STREAM", "true").lower() in ("1", "true", "yes", "tak")
@@ -128,4 +132,3 @@ class StaffPointRules:
 
 
 RULES = StaffPointRules()
-```[cite: 3, 4]
