@@ -1,4 +1,3 @@
-```python
 import asyncio
 import calendar as pycal
 from collections import deque
@@ -267,15 +266,30 @@ def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
 
 
 def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> str:
+    """Renderuje czytelny kalendarz podzielony na paski po 7 dni z oznaczeniem dzisiaj."""
     mapping = {"G": "🟩", "R": "🟥", "O": "🟧", "W": "⬜"}
-    squares = []
-    for i in range(total_days):
-        day_num = i + 1
-        state = cal[i] if i < len(cal) and cal[i] in mapping else ("W" if day_num > day_of_month else "O")
-        squares.append(mapping[state])
-    rows = ["".join(squares[i:i + 7]) for i in range(0, total_days, 7)]
+    rows: list[str] = []
+    week_num = 1
+    for start in range(0, total_days, 7):
+        end = min(start + 7, total_days)
+        chunk = []
+        has_today = False
+        for day_num in range(start + 1, end + 1):
+            idx = day_num - 1
+            state = cal[idx] if idx < len(cal) and cal[idx] in mapping else ("W" if day_num > day_of_month else "O")
+            if day_num == day_of_month:
+                has_today = True
+            chunk.append(mapping[state])
+        range_lbl = f"`{start + 1:02d}-{end:02d}`"
+        today_mark = " ◀ **DZIŚ**" if has_today else ""
+        rows.append(f"**T{week_num}** {range_lbl} {''.join(chunk)}{today_mark}")
+        week_num += 1
     grid = "\n".join(rows)
-    return f"📦 **Dzień: `{day_of_month}/{total_days}`**\n{grid}"
+    return (
+        f"📦 **Dzień: `{day_of_month}/{total_days}`**\n"
+        f"{grid}\n"
+        f"-# 🟩 norma ≥100% • 🟧 dziś w toku • 🟥 brak normy • ⬜ przyszłe dni"
+    )
 
 
 def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
@@ -289,7 +303,7 @@ def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
         description="\n".join(lines) or "Brak danych",
         color=discord.Color.gold(),
     )
-    embed.set_footer(text="Reset topki w każdą niedzielę o 00:00 | Cel: 100%")
+    embed.set_footer(text="Reset topki w każdą niedzielę o 23:59 | Cel: 100%")
     return embed
 
 
@@ -315,7 +329,7 @@ def build_stat_embed(
             f"Wyrobiłeś dzisiaj **{d_pct}%** normy!\n\n"
             f"🏆 Posiadasz: **{w_pts}** punktów\n"
             f"📊 Twoje miejsce w topce: **#{rank_label}**{rank_note}\n\n"
-            f"📅 Kalendarz normy (reset codziennie o 00:00):\n"
+            f"📅 Kalendarz normy (reset codziennie o 00:00, topka niedziela 23:59):\n"
             f"{render_calendar_box(cal, day_of_month, total_days)}"
         ),
         color=discord.Color.green() if d_pct >= 100 else discord.Color.orange(),
@@ -1417,7 +1431,8 @@ async def _fetch_staff_stat_row(user_id: int):
             row = await cur.fetchone()
             await conn.commit()
     if not row:
-        cal = ["O"] * total_days
+        cal = ["W"] * total_days
+        cal[now.day - 1] = "O"
         return {
             "channel_id": None,
             "message_id": None,
@@ -1430,7 +1445,11 @@ async def _fetch_staff_stat_row(user_id: int):
             "last_reset_date": today_str,
         }
     ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset = row
-    cal = ["O"] * total_days if cal_ym != cur_ym else _normalize_calendar(cal_json, total_days)
+    if cal_ym != cur_ym:
+        cal = ["W"] * total_days
+        cal[now.day - 1] = "O"
+    else:
+        cal = _normalize_calendar(cal_json, total_days)
     return {
         "channel_id": ch_id,
         "message_id": msg_id,
@@ -1507,7 +1526,7 @@ class StatyFieldValueModal(discord.ui.Modal):
                 async with _open_db() as conn:
                     cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (target_id,))
                     row = await cur.fetchone()
-                    cal = ["O"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
+                    cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
                     up = raw.upper()
                     if ":" in up:
                         d_s, st_s = [x.strip() for x in up.split(":", 1)]
@@ -1645,7 +1664,7 @@ class StatyEditorView(discord.ui.View):
             async with _open_db() as conn:
                 cur = await conn.execute("SELECT calendar_json, calendar_ym FROM staff_stats WHERE user_id = ?", (self.target.id,))
                 row = await cur.fetchone()
-                cal = ["O"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
+                cal = ["W"] * total_days if (not row or row[1] != cur_ym) else _normalize_calendar(row[0], total_days)
                 cal[day_idx] = state
                 await conn.execute(
                     "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
@@ -2397,6 +2416,7 @@ async def on_message(message: discord.Message):
         return
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
+    is_photo_channel = message.channel.id in cfg.IMAGE_EXEMPT_CHANNELS
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = message.content.lower()
@@ -2405,6 +2425,8 @@ async def on_message(message: discord.Message):
             or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
             for att in message.attachments
         )
+
+        # Wulgaryzmy sprawdzamy wszędzie (poza staffem)
         if any(w in content_lower for w in cfg.BANNED_WORDS):
             try:
                 await message.delete()
@@ -2431,57 +2453,59 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        if any(d in content_lower for d in cfg.BANNED_DOMAINS):
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
-            timeout_applied = False
-            try:
-                if isinstance(message.author, discord.Member):
-                    await message.author.timeout(datetime.timedelta(hours=1), reason="Auto-mute: linki / domeny")
-                    timeout_applied = True
-            except discord.Forbidden:
-                pass
-            embed = discord.Embed(
-                title="🔗 Auto-mute — link / domena",
-                description=(
-                    f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
-                    f"**Kanał:** {message.channel.mention}\n"
-                    f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
-                    f"**Treść:**\n{message.content[:1000] or '*brak*'}"
-                ),
-                color=discord.Color.orange(),
-                timestamp=now_pl(),
-            )
-            await send_general_log(message.guild, embed, avatar_user=message.author)
-            return
+        # Na kanale zdjęć (1586691735948501033) nie usuwamy zdjęć/GIF-ów i nie dajemy mute za linki do GIF-ów / obrazy
+        if not is_photo_channel:
+            if any(d in content_lower for d in cfg.BANNED_DOMAINS):
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                timeout_applied = False
+                try:
+                    if isinstance(message.author, discord.Member):
+                        await message.author.timeout(datetime.timedelta(hours=1), reason="Auto-mute: linki / domeny")
+                        timeout_applied = True
+                except discord.Forbidden:
+                    pass
+                embed = discord.Embed(
+                    title="🔗 Auto-mute — link / domena",
+                    description=(
+                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, embed, avatar_user=message.author)
+                return
 
-        if has_image:
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
-            timeout_applied = False
-            try:
-                if isinstance(message.author, discord.Member):
-                    await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: zdjęcia")
-                    timeout_applied = True
-            except discord.Forbidden:
-                pass
-            embed = discord.Embed(
-                title="🖼️ Auto-mute — zdjęcia",
-                description=(
-                    f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
-                    f"**Kanał:** {message.channel.mention}\n"
-                    f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
-                    f"**Treść:**\n{message.content[:1000] or '*brak*'}"
-                ),
-                color=discord.Color.orange(),
-                timestamp=now_pl(),
-            )
-            await send_general_log(message.guild, embed, avatar_user=message.author)
-            return
+            if has_image:
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                timeout_applied = False
+                try:
+                    if isinstance(message.author, discord.Member):
+                        await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: zdjęcia")
+                        timeout_applied = True
+                except discord.Forbidden:
+                    pass
+                embed = discord.Embed(
+                    title="🖼️ Auto-mute — zdjęcia",
+                    description=(
+                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, embed, avatar_user=message.author)
+                return
 
     if is_main_guild and message.channel.id != cfg.CH_LOGS_GENERAL:
         pings = _extract_pings(message)
@@ -2621,7 +2645,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     await send_general_log(after.guild, embed, avatar_user=after.author)
 
 
-# ---------------- PĘTLA CO 1 MINUTĘ + 00:00 + AUTO-SYNC ----------------
+# ---------------- PĘTLA CO 1 MINUTĘ + 00:00 + RESET NIEDZIELA 23:59 ----------------
 async def _edit_or_send_embed(
     ch: discord.TextChannel,
     msg_id: int | None,
@@ -2684,7 +2708,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
             if run_day_rollover:
                 for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset) in enumerate(rows):
                     month_changed = bool(cal_ym and cal_ym != cur_ym)
-                    cal = ["O"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
+                    cal = ["W"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
 
                     if last_reset and last_reset != today_str and not month_changed:
                         try:
@@ -2716,12 +2740,14 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         )
                         rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str)
 
-                if now.hour == 0 and now.minute == 0 and now.weekday() == 6 and _last_weekly_reset_date != today_str:
+                # Reset całej topki i punktów w niedzielę o 23:59 (Europe/Warsaw)
+                if now.weekday() == 6 and now.hour == 23 and now.minute == 59 and _last_weekly_reset_date != today_str:
                     _last_weekly_reset_date = today_str
                     await conn.execute("UPDATE staff_stats SET weekly_points = 0")
                     rows = [(r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8], r[9]) for r in rows]
                     _last_stat_hash.clear()
                     _last_top_hash.clear()
+                    print(f"[OK] Reset tygodniowy topki i punktów (Niedziela 23:59, {today_str}).")
 
             ranked = sorted(rows, key=lambda r: (-r[6], r[0]))
             rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
@@ -2737,7 +2763,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                     ch = await ensure_staff_stat_channel(member)
                     msg_id = None
 
-                cal = ["O"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
+                cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
                 cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
                 cal_s = json.dumps(cal)
 
@@ -3033,4 +3059,3 @@ if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Brak DISCORD_TOKEN w .env")
     bot.run(TOKEN)
-```[cite: 1, 2, 3, 4]
