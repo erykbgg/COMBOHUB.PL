@@ -51,9 +51,23 @@ CH_TOP_ADMIN = 1583253531371249774
 CH_LOGS_GENERAL = 1585246921344290918
 CH_LOGS_TICKET = 1585247152291192853
 CH_PHOTOS = _env_int("CH_PHOTOS", 1586691735948501033)
+CH_GIF_PHOTOS = _env_int("CH_GIF_PHOTOS", 1587092834660393021)
 
-# Kanały zwolnione z usuwania zdjęć/GIF-ów i auto-mute za obrazy/linki
-IMAGE_EXEMPT_CHANNELS = {CH_PHOTOS}
+# Kanały zwolnione z usuwania zdjęć/GIF-ów i auto-mute za obrazy/linki do GIF-ów
+IMAGE_EXEMPT_CHANNELS = {CH_PHOTOS, CH_GIF_PHOTOS}
+
+GIF_LINK_PATTERNS = (
+    "tenor.com/view/",
+    "media.tenor.com/",
+    "giphy.com/gifs/",
+    "media.giphy.com/",
+    "i.giphy.com/",
+    ".gif",
+    ".webp",
+    ".png",
+    ".jpg",
+    ".jpeg",
+)
 
 LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "false").lower() in ("1", "true", "yes", "tak")
 LOG_AUDIT_STREAM = os.getenv("LOG_AUDIT_STREAM", "true").lower() in ("1", "true", "yes", "tak")
