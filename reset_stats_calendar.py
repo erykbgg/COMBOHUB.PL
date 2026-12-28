@@ -2,11 +2,12 @@ import asyncio
 import calendar as pycal
 import datetime
 import json
-from zoneinfo import ZoneInfo
 import aiosqlite
 
-DB_PATH = "combohub.db"
-PL_TZ = ZoneInfo("Europe/Warsaw")
+import db
+
+DB_PATH = db.DB_PATH
+PL_TZ = db.PL_TZ
 
 
 async def reset_calendar_to_current_month() -> None:
