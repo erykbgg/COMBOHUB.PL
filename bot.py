@@ -554,59 +554,66 @@ async def _poll_audit_stream(guild: discord.Guild):
 
     if guild.id not in _audit_bootstrapped:
         for e in entries:
-            _seen_audit_ids.add(e.id)
+            eid = getattr(e, "id", None)
+            if eid is not None:
+                _seen_audit_ids.add(eid)
         _audit_bootstrapped.add(guild.id)
         return
 
-    new_entries = [e for e in reversed(entries) if e.id not in _seen_audit_ids]
+    new_entries = [e for e in reversed(entries) if getattr(e, "id", None) not in _seen_audit_ids]
     for entry in new_entries:
-        _seen_audit_ids.add(entry.id)
+        eid = getattr(entry, "id", None)
+        if eid is not None:
+            _seen_audit_ids.add(eid)
         if len(_seen_audit_ids) > 5000:
             _seen_audit_ids.clear()
 
-        action_name = entry.action.name.lower()
-        if action_name in {
-            "member_role_update", "member_kick", "member_ban_add", "member_ban_remove",
-            "member_move", "member_disconnect", "channel_create", "channel_delete",
-            "channel_update", "overwrite_create", "overwrite_update", "overwrite_delete",
-            "role_create", "role_delete", "role_update", "guild_update", "message_delete",
-            "invite_create", "invite_delete",
-        }:
-            continue
+        try:
+            action_name = entry.action.name.lower()
+            if action_name in {
+                "member_role_update", "member_kick", "member_ban_add", "member_ban_remove",
+                "member_move", "member_disconnect", "channel_create", "channel_delete",
+                "channel_update", "overwrite_create", "overwrite_update", "overwrite_delete",
+                "role_create", "role_delete", "role_update", "guild_update", "message_delete",
+                "invite_create", "invite_delete",
+            }:
+                continue
 
-        actor = entry.user
-        _, target_txt = _safe_audit_target(entry)
+            actor = entry.user
+            _, target_txt = _safe_audit_target(entry)
 
-        details: list[str] = []
-        if entry.reason:
-            details.append(f"**Powód:** `{entry.reason}`")
-        if entry.changes:
-            try:
-                for attr in dir(entry.changes.before):
-                    if attr.startswith("_"):
-                        continue
-                    bv = getattr(entry.changes.before, attr, None)
-                    av = getattr(entry.changes.after, attr, None)
-                    if bv != av and not callable(bv):
-                        details.append(f"• `{attr}`: `{bv}` → `{av}`")
-            except Exception:
-                pass
+            details: list[str] = []
+            if entry.reason:
+                details.append(f"**Powód:** `{entry.reason}`")
+            if entry.changes:
+                try:
+                    for attr in dir(entry.changes.before):
+                        if attr.startswith("_"):
+                            continue
+                        bv = getattr(entry.changes.before, attr, None)
+                        av = getattr(entry.changes.after, attr, None)
+                        if bv != av and not callable(bv):
+                            details.append(f"• `{attr}`: `{bv}` → `{av}`")
+                except Exception:
+                    pass
 
-        desc = (
-            f"**Akcja (Dziennik zdarzeń):** `{entry.action.name}`\n"
-            f"**Kto:** {actor.mention if actor else 'nieznany'}\n"
-            + (f"**Cel:** {target_txt}\n" if target_txt else "")
-            + ("\n".join(details[:10]) if details else "")
-        )
-        embed = discord.Embed(
-            title=f"📒 Dziennik zdarzeń — {entry.action.name.replace('_', ' ').title()}",
-            description=desc[:4000],
-            color=discord.Color.dark_teal(),
-            timestamp=now_pl(),
-        )
-        if actor:
-            embed.set_author(name=f"Wykonawca: {actor.display_name}", icon_url=actor.display_avatar.url)
-        await send_general_log(guild, embed)
+            desc = (
+                f"**Akcja (Dziennik zdarzeń):** `{entry.action.name}`\n"
+                f"**Kto:** {actor.mention if actor else 'nieznany'}\n"
+                + (f"**Cel:** {target_txt}\n" if target_txt else "")
+                + ("\n".join(details[:10]) if details else "")
+            )
+            embed = discord.Embed(
+                title=f"📒 Dziennik zdarzeń — {entry.action.name.replace('_', ' ').title()}",
+                description=desc[:4000],
+                color=discord.Color.dark_teal(),
+                timestamp=now_pl(),
+            )
+            if actor:
+                embed.set_author(name=f"Wykonawca: {actor.display_name}", icon_url=actor.display_avatar.url)
+            await send_general_log(guild, embed)
+        except Exception as exc:
+            print(f"[WARN] Pominięto wpis audytu id={eid}: {exc}")
 
 
 # ---------------- WERYFIKACJA ----------------
@@ -2179,7 +2186,6 @@ async def on_message(message: discord.Message):
         content_lower = (message.content or "").lower()
         has_media = _has_image_or_gif_link(message)
 
-        # Wulgaryzmy sprawdzamy wszędzie (poza rangą 1583136977937764422)
         if any(w in content_lower for w in cfg.BANNED_WORDS):
             try:
                 await message.delete()
@@ -2206,7 +2212,7 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # Na kanałach zwolnionych (m.in. 1587092834660393021 i CH_PHOTOS) każdy może wysyłać zdjęcia, GIF-y i linki do GIF-ów
+        # TYLKO na kanale 1587092834660393021 można wysyłać zdjęcia i GIF-y
         if not is_image_exempt_channel:
             if has_media:
                 try:
@@ -2457,14 +2463,15 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
 
     async with _db_lock:
         async with _open_db() as conn:
-            cur = await conn.execute(
-                """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
-                   FROM staff_stats WHERE is_active = 1 ORDER BY weekly_points DESC, user_id ASC"""
+            cur_all = await conn.execute(
+                """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date, is_active
+                   FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
             )
-            rows = [r for r in await cur.fetchall() if r[0] in staff_ids]
+            all_rows = list(await cur_all.fetchall())
 
+            # Rollover o północy dotyczy WSZYSTKICH zapisanych osób (nawet bez rangi)
             if run_day_rollover:
-                for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset) in enumerate(rows):
+                for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset, is_active) in enumerate(all_rows):
                     month_changed = bool(cal_ym and cal_ym != cur_ym)
                     cal = ["W"] * total_days if month_changed else _normalize_calendar(cal_json, total_days)
 
@@ -2487,7 +2494,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                                WHERE user_id = ?""",
                             (cal_s, cur_ym, today_str, user_id),
                         )
-                        rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, cur_ym, today_str)
+                        all_rows[idx] = (user_id, ch_id, msg_id, 0, 0, 0, w_pts, cal_s, cur_ym, today_str, is_active)
                         _last_stat_hash.pop(user_id, None)
                     elif not cal_ym or not last_reset:
                         cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
@@ -2496,16 +2503,17 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                             "UPDATE staff_stats SET calendar_json = ?, calendar_ym = ?, last_reset_date = ? WHERE user_id = ?",
                             (cal_s, cur_ym, today_str, user_id),
                         )
-                        rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str)
+                        all_rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str, is_active)
 
                 if now.weekday() == 6 and (now.hour, now.minute) >= (23, 59) and _last_weekly_reset_date != today_str:
                     _last_weekly_reset_date = today_str
                     await conn.execute("UPDATE staff_stats SET weekly_points = 0")
-                    rows = [(r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8], r[9]) for r in rows]
+                    all_rows = [(r[0], r[1], r[2], r[3], r[4], r[5], 0, r[7], r[8], r[9], r[10]) for r in all_rows]
                     _last_stat_hash.clear()
                     _last_top_hash.clear()
                     print(f"[OK] Reset tygodniowy topki i punktów (Niedziela 23:59, {today_str}).")
 
+            rows = [r[:10] for r in all_rows if r[10] == 1 and r[0] in staff_ids]
             ranked = sorted(rows, key=lambda r: (-r[6], r[0]))
             rank_map = {r[0]: idx + 1 for idx, r in enumerate(ranked)}
             first_uid = ranked[0][0] if ranked else None
