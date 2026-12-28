@@ -240,6 +240,18 @@ def is_staff_exempt_from_automod(member: discord.abc.User) -> bool:
     return any(r.id == cfg.ROLE_STAFF_MAIN for r in member.roles)
 
 
+def _has_image_or_gif_link(message: discord.Message) -> bool:
+    has_attachment = any(
+        (att.content_type and att.content_type.startswith("image/"))
+        or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+        for att in message.attachments
+    )
+    if has_attachment:
+        return True
+    content_lower = (message.content or "").lower()
+    return any(pat in content_lower for pat in cfg.GIF_LINK_PATTERNS)
+
+
 def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
     try:
         raw = json.loads(cal_json or "[]")
@@ -266,7 +278,6 @@ def _day_state_at_midnight(d_pct: int, current_state: str = "O") -> str:
 
 
 def render_calendar_box(cal: list[str], day_of_month: int, total_days: int) -> str:
-    """Kolumny po 7 dni z wyraźnymi odstępami i oznaczeniem DZIŚ."""
     mapping = {"G": "🟩", "R": "🟥", "O": "🟧", "W": "⬜"}
     rows: list[str] = []
     week_num = 1
@@ -510,45 +521,6 @@ async def _find_audit_entry(
     except (discord.Forbidden, discord.HTTPException, TypeError):
         return None
     return None
-
-
-def _permission_diff_lines(before_perms: discord.Permissions, after_perms: discord.Permissions) -> list[str]:
-    lines: list[str] = []
-    for name, b_val in before_perms:
-        a_val = getattr(after_perms, name, False)
-        if b_val != a_val:
-            lines.append(f"• `{name}`: `{'TAK' if b_val else 'NIE'}` → `{'TAK' if a_val else 'NIE'}`")
-    return lines
-
-
-def _summarize_overwrites(
-    before: discord.abc.GuildChannel,
-    after: discord.abc.GuildChannel,
-) -> list[str]:
-    changes: list[str] = []
-    keys = set(before.overwrites.keys()) | set(after.overwrites.keys())
-    for target in keys:
-        b_ow = before.overwrites.get(target)
-        a_ow = after.overwrites.get(target)
-        if b_ow == a_ow:
-            continue
-        target_label = target.mention if hasattr(target, "mention") else f"`{target.id}`"
-        if b_ow is None and a_ow is not None:
-            changes.append(f"• Dodano uprawnienia dla {target_label}")
-        elif b_ow is not None and a_ow is None:
-            changes.append(f"• Usunięto uprawnienia dla {target_label}")
-        else:
-            b_allow, b_deny = b_ow.pair()
-            a_allow, a_deny = a_ow.pair()
-            diffs = []
-            for perm_name, _ in b_ow:
-                b_state = "allow" if getattr(b_allow, perm_name, False) else ("deny" if getattr(b_deny, perm_name, False) else "neutral")
-                a_state = "allow" if getattr(a_allow, perm_name, False) else ("deny" if getattr(a_deny, perm_name, False) else "neutral")
-                if b_state != a_state:
-                    diffs.append(f"{perm_name}: {b_state} → {a_state}")
-            if diffs:
-                changes.append(f"• {target_label}: " + ", ".join(diffs[:10]))
-    return changes[:12]
 
 
 def _extract_pings(message: discord.Message) -> list[str]:
@@ -951,7 +923,7 @@ class TicketControlsView(discord.ui.View):
                 )
                 counts = await cur_cnt.fetchall()
                 await conn.execute(
-                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                     (interaction.user.id, cur_ym, today_str),
                 )
                 await conn.execute(
@@ -960,7 +932,8 @@ class TicketControlsView(discord.ui.View):
                            daily_norm_pct = daily_norm_pct + ?,
                            weekly_points = weekly_points + ?,
                            calendar_ym = COALESCE(NULLIF(calendar_ym, ''), ?),
-                           last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
+                           last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?),
+                           is_active = 1
                        WHERE user_id = ?""",
                     (cfg.RULES.close_norm_pct, cfg.RULES.close_points, cur_ym, today_str, interaction.user.id),
                 )
@@ -1245,16 +1218,17 @@ class MediaAppView(discord.ui.View):
 
                     if member:
                         try:
+                            member_role_ids = {r.id for r in member.roles}
                             to_remove = [
                                 interaction.guild.get_role(r_id)
                                 for _, _, r_id in cfg.MEDIA_STAGES
-                                if r_id and r_id != role_id and interaction.guild.get_role(r_id) in member.roles
+                                if r_id and r_id != role_id and r_id in member_role_ids
                             ]
                             if to_remove:
                                 await member.remove_roles(*[r for r in to_remove if r], reason="Zmiana etapu podania")
                             if role_id:
                                 target_role = interaction.guild.get_role(role_id)
-                                if target_role and target_role not in member.roles:
+                                if target_role and target_role.id not in member_role_ids:
                                     await member.add_roles(target_role, reason="Zmiana etapu podania")
                         except discord.Forbidden:
                             role_warn = " (Brak uprawnień do zmiany ról — przesuń rolę bota wyżej w ustawieniach serwera.)"
@@ -1422,7 +1396,7 @@ async def _fetch_staff_stat_row(user_id: int):
     async with _db_lock:
         async with _open_db() as conn:
             await conn.execute(
-                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                 (user_id, cur_ym, today_str),
             )
             cur = await conn.execute(
@@ -1468,7 +1442,7 @@ async def _fetch_staff_stat_row(user_id: int):
 async def _get_staff_rank(user_id: int) -> tuple[int, int]:
     async with _db_lock:
         async with _open_db() as conn:
-            cur = await conn.execute("SELECT user_id FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
+            cur = await conn.execute("SELECT user_id FROM staff_stats WHERE is_active = 1 ORDER BY weekly_points DESC, user_id ASC")
             rows = [r[0] for r in await cur.fetchall()]
     if user_id not in rows:
         return (len(rows) + 1, max(1, len(rows) + 1))
@@ -1562,7 +1536,7 @@ class StatyFieldValueModal(discord.ui.Modal):
         async with _db_lock:
             async with _open_db() as conn:
                 await conn.execute(
-                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                     (target_id, cur_ym, today_str),
                 )
                 if self.field == "rank":
@@ -1748,7 +1722,7 @@ async def _send_initial_staff_stat_embed(guild: discord.Guild, member: discord.M
     async with _db_lock:
         async with _open_db() as conn:
             await conn.execute(
-                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                 (member.id, cur_ym, today_str),
             )
             cur = await conn.execute(
@@ -1761,7 +1735,7 @@ async def _send_initial_staff_stat_embed(guild: discord.Guild, member: discord.M
             cal = ["W"] * total_days if (cal_ym and cal_ym != cur_ym) else _normalize_calendar(cal_json, total_days)
             cal[day_idx] = _day_state_during_day(d_pct, cal[day_idx])
 
-            rank_cur = await conn.execute("SELECT user_id FROM staff_stats ORDER BY weekly_points DESC, user_id ASC")
+            rank_cur = await conn.execute("SELECT user_id FROM staff_stats WHERE is_active = 1 ORDER BY weekly_points DESC, user_id ASC")
             order_ids = [r[0] for r in await rank_cur.fetchall()]
             rank_pos = order_ids.index(member.id) + 1 if member.id in order_ids else len(order_ids) + 1
 
@@ -1774,7 +1748,7 @@ async def _send_initial_staff_stat_embed(guild: discord.Guild, member: discord.M
             _last_stat_hash[member.id] = _embed_signature(embed)
             await conn.execute(
                 """UPDATE staff_stats
-                   SET channel_id = ?, message_id = ?, calendar_json = ?, calendar_ym = ?, last_reset_date = ?
+                   SET channel_id = ?, message_id = ?, calendar_json = ?, calendar_ym = ?, last_reset_date = ?, is_active = 1
                    WHERE user_id = ?""",
                 (ch.id, msg.id, json.dumps(cal), cur_ym, today_str, member.id),
             )
@@ -1808,18 +1782,24 @@ async def ensure_staff_stat_channel(member: discord.Member):
                     overwrites=overwrites,
                 )
                 await conn.execute(
-                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                     (member.id, ym_key(now), now.strftime("%Y-%m-%d")),
                 )
                 await conn.execute(
-                    "UPDATE staff_stats SET channel_id = ?, message_id = NULL WHERE user_id = ?",
+                    "UPDATE staff_stats SET channel_id = ?, message_id = NULL, is_active = 1 WHERE user_id = ?",
                     (ch.id, member.id),
                 )
                 await conn.commit()
                 created_new = True
+            else:
+                await conn.execute("UPDATE staff_stats SET is_active = 1 WHERE user_id = ?", (member.id,))
+                await conn.commit()
 
-    if created_new and isinstance(ch, discord.TextChannel):
-        await _send_initial_staff_stat_embed(guild, member, ch)
+    if isinstance(ch, discord.TextChannel):
+        if created_new:
+            await _send_initial_staff_stat_embed(guild, member, ch)
+        else:
+            _last_stat_hash.pop(member.id, None)
     return ch
 
 
@@ -1835,11 +1815,14 @@ async def remove_staff_stat_channel(member: discord.Member):
                         await ch.delete(reason="Utrata rangi Administracja serwera")
                     except discord.HTTPException:
                         pass
-            await conn.execute("DELETE FROM staff_stats WHERE user_id = ?", (member.id,))
+            # Zachowujemy wcześniejsze statystyki, punkty i kalendarz w bazie
+            await conn.execute(
+                "UPDATE staff_stats SET channel_id = NULL, message_id = NULL, is_active = 0 WHERE user_id = ?",
+                (member.id,),
+            )
             await conn.commit()
     _last_stat_hash.pop(member.id, None)
     _last_top_hash.pop(member.guild.id, None)
-    await _sync_guild_stats_and_top(member.guild, run_day_rollover=False)
 
 
 async def sync_all_staff_stat_channels(guild: discord.Guild) -> int:
@@ -1860,7 +1843,10 @@ async def sync_all_staff_stat_channels(guild: discord.Guild) -> int:
                                 await ch.delete(reason="Brak rangi Administracja serwera")
                             except discord.HTTPException:
                                 pass
-                    await conn.execute("DELETE FROM staff_stats WHERE user_id = ?", (uid,))
+                    await conn.execute(
+                        "UPDATE staff_stats SET channel_id = NULL, message_id = NULL, is_active = 0 WHERE user_id = ?",
+                        (uid,),
+                    )
                     _last_stat_hash.pop(uid, None)
             await conn.commit()
 
@@ -2173,10 +2159,12 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     has_staff = cfg.ROLE_STAFF_MAIN in after_ids
     if not had_staff and has_staff:
         await ensure_staff_stat_channel(after)
+        _last_stat_hash.pop(after.id, None)
         _last_top_hash.pop(after.guild.id, None)
-        await _sync_guild_stats_and_top(after.guild, run_day_rollover=False)
+        asyncio.create_task(_sync_guild_stats_and_top(after.guild, run_day_rollover=False))
     elif had_staff and not has_staff:
         await remove_staff_stat_channel(after)
+        asyncio.create_task(_sync_guild_stats_and_top(after.guild, run_day_rollover=False))
 
 
 @bot.event
@@ -2185,17 +2173,13 @@ async def on_message(message: discord.Message):
         return
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
-    is_photo_channel = message.channel.id in cfg.IMAGE_EXEMPT_CHANNELS
+    is_image_exempt_channel = message.channel.id in cfg.IMAGE_EXEMPT_CHANNELS
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
-        content_lower = message.content.lower()
-        has_image = any(
-            (att.content_type and att.content_type.startswith("image/"))
-            or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
-            for att in message.attachments
-        )
+        content_lower = (message.content or "").lower()
+        has_media = _has_image_or_gif_link(message)
 
-        # Wulgaryzmy sprawdzamy wszędzie (poza staffem)
+        # Wulgaryzmy sprawdzamy wszędzie (poza rangą 1583136977937764422)
         if any(w in content_lower for w in cfg.BANNED_WORDS):
             try:
                 await message.delete()
@@ -2222,8 +2206,34 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # Na kanale zdjęć (1586691735948501033) nie usuwamy zdjęć/GIF-ów i nie dajemy mute za linki/obrazy
-        if not is_photo_channel:
+        # Na kanałach zwolnionych (m.in. 1587092834660393021 i CH_PHOTOS) każdy może wysyłać zdjęcia, GIF-y i linki do GIF-ów
+        if not is_image_exempt_channel:
+            if has_media:
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                timeout_applied = False
+                try:
+                    if isinstance(message.author, discord.Member):
+                        await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: zdjęcia / GIF-y")
+                        timeout_applied = True
+                except discord.Forbidden:
+                    pass
+                embed = discord.Embed(
+                    title="🖼️ Auto-mute — zdjęcia / GIF-y",
+                    description=(
+                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, embed, avatar_user=message.author)
+                return
+
             if any(d in content_lower for d in cfg.BANNED_DOMAINS):
                 try:
                     await message.delete()
@@ -2242,32 +2252,6 @@ async def on_message(message: discord.Message):
                         f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
                         f"**Kanał:** {message.channel.mention}\n"
                         f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
-                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
-                    ),
-                    color=discord.Color.orange(),
-                    timestamp=now_pl(),
-                )
-                await send_general_log(message.guild, embed, avatar_user=message.author)
-                return
-
-            if has_image:
-                try:
-                    await message.delete()
-                except discord.HTTPException:
-                    pass
-                timeout_applied = False
-                try:
-                    if isinstance(message.author, discord.Member):
-                        await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: zdjęcia")
-                        timeout_applied = True
-                except discord.Forbidden:
-                    pass
-                embed = discord.Embed(
-                    title="🖼️ Auto-mute — zdjęcia",
-                    description=(
-                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
-                        f"**Kanał:** {message.channel.mention}\n"
-                        f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
                         f"**Treść:**\n{message.content[:1000] or '*brak*'}"
                     ),
                     color=discord.Color.orange(),
@@ -2352,7 +2336,7 @@ async def on_message(message: discord.Message):
                     )
                 if isinstance(message.author, discord.Member) and any(r.id in cfg.STAFF_TICKET_CLAIMERS for r in message.author.roles):
                     await conn.execute(
-                        "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                        "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                         (message.author.id, cur_ym, today_str),
                     )
                     await conn.execute(
@@ -2361,7 +2345,8 @@ async def on_message(message: discord.Message):
                                daily_norm_pct = daily_norm_pct + ?,
                                weekly_points = weekly_points + ?,
                                calendar_ym = COALESCE(NULLIF(calendar_ym, ''), ?),
-                               last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?)
+                               last_reset_date = COALESCE(NULLIF(last_reset_date, ''), ?),
+                               is_active = 1
                            WHERE user_id = ?""",
                         (cfg.RULES.msg_norm_pct, cfg.RULES.msg_points, cur_ym, today_str, message.author.id),
                     )
@@ -2474,7 +2459,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
         async with _open_db() as conn:
             cur = await conn.execute(
                 """SELECT user_id, channel_id, message_id, daily_msgs, daily_closed, daily_norm_pct, weekly_points, calendar_json, calendar_ym, last_reset_date
-                   FROM staff_stats ORDER BY weekly_points DESC, user_id ASC"""
+                   FROM staff_stats WHERE is_active = 1 ORDER BY weekly_points DESC, user_id ASC"""
             )
             rows = [r for r in await cur.fetchall() if r[0] in staff_ids]
 
@@ -2513,7 +2498,6 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         )
                         rows[idx] = (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_s, cur_ym, today_str)
 
-                # Reset całej topki i punktów w niedzielę o 23:59 (Europe/Warsaw)
                 if now.weekday() == 6 and (now.hour, now.minute) >= (23, 59) and _last_weekly_reset_date != today_str:
                     _last_weekly_reset_date = today_str
                     await conn.execute("UPDATE staff_stats SET weekly_points = 0")
@@ -2531,7 +2515,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                 member = guild.get_member(user_id)
                 if not member or cfg.ROLE_STAFF_MAIN not in {r.id for r in member.roles}:
                     continue
-                ch = guild.get_channel(ch_id)
+                ch = guild.get_channel(ch_id) if ch_id else None
                 if not isinstance(ch, discord.TextChannel):
                     ch = await ensure_staff_stat_channel(member)
                     msg_id = None
@@ -2571,7 +2555,7 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
                         "UPDATE staff_stats SET message_id = ?, calendar_json = ?, calendar_ym = ? WHERE user_id = ?",
                         (new_msg_id, cal_s, cur_ym, user_id),
                     )
-                await asyncio.sleep(0.2)
+                await asyncio.sleep(0.1)
 
             t_cur = await conn.execute("SELECT channel_id, message_id, limit_count FROM top_board WHERE guild_id = ?", (guild.id,))
             t_row = await t_cur.fetchone()
@@ -2780,7 +2764,10 @@ async def topka(interaction: discord.Interaction, ile: int = 3):
         return
     async with _db_lock:
         async with _open_db() as conn:
-            cur = await conn.execute("SELECT user_id, weekly_points FROM staff_stats ORDER BY weekly_points DESC LIMIT ?", (ile,))
+            cur = await conn.execute(
+                "SELECT user_id, weekly_points FROM staff_stats WHERE is_active = 1 ORDER BY weekly_points DESC LIMIT ?",
+                (ile,),
+            )
             rows = await cur.fetchall()
             embed = build_top_embed(rows, ile)
             files = build_asset_files(embed, use_logo=True, use_banner=False)
@@ -2821,7 +2808,7 @@ async def staty_edytuj(interaction: discord.Interaction, admin: discord.Member, 
         async with _db_lock:
             async with _open_db() as conn:
                 await conn.execute(
-                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                     (admin.id, ym_key(now), now.strftime("%Y-%m-%d")),
                 )
                 await rebalance_staff_ranks(conn, admin.id, max(1, miejsce))
