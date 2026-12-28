@@ -19,7 +19,7 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 PL_TZ = db.PL_TZ
 
-# Kanał zdjęć/GIF-ów dozwolony awaryjnie niezależnie od nadpisań w .env
+# Kanał zdjęć/GIF-ów — nigdy nie daje mute za zdjęcia ani GIF-y
 PHOTO_EXEMPT_CHANNEL_ID = 1587114420486537368
 
 intents = discord.Intents.all()
@@ -47,13 +47,31 @@ _log_backoff_until: dict[int, float] = {}
 
 
 def _get_image_exempt_channels() -> set[int]:
-    configured = getattr(cfg, "IMAGE_EXEMPT_CHANNELS", set())
-    channels = {int(c) for c in configured if c}
+    channels: set[int] = {PHOTO_EXEMPT_CHANNEL_ID}
+    for attr in ("IMAGE_EXEMPT_CHANNELS",):
+        configured = getattr(cfg, attr, None)
+        if configured:
+            for item in configured:
+                try:
+                    channels.add(int(item))
+                except (TypeError, ValueError):
+                    pass
     ch_gif_photos = getattr(cfg, "CH_GIF_PHOTOS", None)
     if ch_gif_photos:
-        channels.add(int(ch_gif_photos))
-    channels.add(PHOTO_EXEMPT_CHANNEL_ID)
+        try:
+            channels.add(int(ch_gif_photos))
+        except (TypeError, ValueError):
+            pass
     return channels
+
+
+def _is_image_exempt_message(message: discord.Message) -> bool:
+    exempt = _get_image_exempt_channels()
+    ids = {message.channel.id}
+    parent_id = getattr(message.channel, "parent_id", None)
+    if parent_id is not None:
+        ids.add(parent_id)
+    return bool(ids & exempt)
 
 
 def _embed_signature(embed: discord.Embed) -> str:
@@ -2193,8 +2211,7 @@ async def on_message(message: discord.Message):
         return
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
-    exempt_channels = _get_image_exempt_channels()
-    is_image_exempt_channel = message.channel.id in exempt_channels
+    is_image_exempt_channel = _is_image_exempt_message(message)
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = (message.content or "").lower()
@@ -2226,7 +2243,7 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # TYLKO na kanale zdjęć/GIF-ów (1587114420486537368) można wysyłać zdjęcia i GIF-y
+        # Kanał 1587114420486537368 (oraz wątki pod nim) pozwala na zdjęcia, GIF-y i linki do mediów
         if not is_image_exempt_channel:
             if has_media:
                 try:
