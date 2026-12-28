@@ -19,6 +19,9 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 PL_TZ = db.PL_TZ
 
+# Kanał zdjęć/GIF-ów dozwolony awaryjnie niezależnie od nadpisań w .env
+PHOTO_EXEMPT_CHANNEL_ID = 1587114420486537368
+
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -41,6 +44,16 @@ _last_weekly_reset_date: str = ""
 _log_queue: asyncio.Queue[tuple[int, int, discord.Embed, discord.abc.User | None]] | None = None
 _log_worker_task: asyncio.Task | None = None
 _log_backoff_until: dict[int, float] = {}
+
+
+def _get_image_exempt_channels() -> set[int]:
+    configured = getattr(cfg, "IMAGE_EXEMPT_CHANNELS", set())
+    channels = {int(c) for c in configured if c}
+    ch_gif_photos = getattr(cfg, "CH_GIF_PHOTOS", None)
+    if ch_gif_photos:
+        channels.add(int(ch_gif_photos))
+    channels.add(PHOTO_EXEMPT_CHANNEL_ID)
+    return channels
 
 
 def _embed_signature(embed: discord.Embed) -> str:
@@ -1822,7 +1835,6 @@ async def remove_staff_stat_channel(member: discord.Member):
                         await ch.delete(reason="Utrata rangi Administracja serwera")
                     except discord.HTTPException:
                         pass
-            # Zachowujemy wcześniejsze statystyki, punkty i kalendarz w bazie
             await conn.execute(
                 "UPDATE staff_stats SET channel_id = NULL, message_id = NULL, is_active = 0 WHERE user_id = ?",
                 (member.id,),
@@ -1950,6 +1962,7 @@ async def on_ready():
         sync_loop.start()
     if not weekly_reset_loop.is_running():
         weekly_reset_loop.start()
+    print(f"[OK] IMAGE_EXEMPT_CHANNELS={sorted(_get_image_exempt_channels())}")
     print(f"Zalogowano jako {bot.user} (CLIENT_ID={cfg.CLIENT_ID})")
 
 
@@ -2180,7 +2193,8 @@ async def on_message(message: discord.Message):
         return
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
-    is_image_exempt_channel = message.channel.id in cfg.IMAGE_EXEMPT_CHANNELS
+    exempt_channels = _get_image_exempt_channels()
+    is_image_exempt_channel = message.channel.id in exempt_channels
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = (message.content or "").lower()
@@ -2212,7 +2226,7 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # TYLKO na kanale 1587092834660393021 można wysyłać zdjęcia i GIF-y
+        # TYLKO na kanale zdjęć/GIF-ów (1587114420486537368) można wysyłać zdjęcia i GIF-y
         if not is_image_exempt_channel:
             if has_media:
                 try:
@@ -2469,7 +2483,6 @@ async def _sync_guild_stats_and_top(guild: discord.Guild, *, run_day_rollover: b
             )
             all_rows = list(await cur_all.fetchall())
 
-            # Rollover o północy dotyczy WSZYSTKICH zapisanych osób (nawet bez rangi)
             if run_day_rollover:
                 for idx, (user_id, ch_id, msg_id, d_msgs, d_closed, d_pct, w_pts, cal_json, cal_ym, last_reset, is_active) in enumerate(all_rows):
                     month_changed = bool(cal_ym and cal_ym != cur_ym)
