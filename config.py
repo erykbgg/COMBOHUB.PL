@@ -53,8 +53,9 @@ CH_LOGS_TICKET = 1585247152291192853
 CH_PHOTOS = _env_int("CH_PHOTOS", 1586691735948501033)
 CH_GIF_PHOTOS = _env_int("CH_GIF_PHOTOS", 1587092834660393021)
 
-# Kanały zwolnione z usuwania zdjęć/GIF-ów i auto-mute za obrazy/linki do GIF-ów
-IMAGE_EXEMPT_CHANNELS = {CH_PHOTOS, CH_GIF_PHOTOS}
+# TYLKO kanał 1587092834660393021 pozwala na wysyłanie zdjęć i GIF-ów.
+# Na wszystkich pozostałych kanałach (w tym CH_PHOTOS) zdjęcia/GIF-y dają mute.
+IMAGE_EXEMPT_CHANNELS = {CH_GIF_PHOTOS}
 
 GIF_LINK_PATTERNS = (
     "tenor.com/view/",
