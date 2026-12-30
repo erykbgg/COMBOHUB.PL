@@ -53,7 +53,6 @@ CH_LOGS_TICKET = 1585247152291192853
 CH_PHOTOS = _env_int("CH_PHOTOS", 1586691735948501033)
 CH_GIF_PHOTOS = 1587114420486537368
 
-# Kanał 1587114420486537368 (oraz wątki pod nim) jest całkowicie zwolniony z auto-mute za zdjęcia/GIF-y.
 IMAGE_EXEMPT_CHANNELS: set[int] = {1587114420486537368}
 
 GIF_LINK_PATTERNS = (
@@ -146,3 +145,6 @@ class StaffPointRules:
 
 
 RULES = StaffPointRules()
+```[cite: 7]
+
+---
