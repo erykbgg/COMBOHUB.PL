@@ -88,6 +88,28 @@ async def init_db() -> None:
                 detail TEXT NOT NULL
             )
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS suggestions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER UNIQUE,
+                author_id INTEGER NOT NULL,
+                author_name TEXT NOT NULL,
+                author_avatar_url TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                created_at_str TEXT NOT NULL,
+                yes_count INTEGER NOT NULL DEFAULT 0,
+                no_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS suggestion_votes (
+                suggestion_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                vote TEXT NOT NULL,
+                PRIMARY KEY (suggestion_id, user_id)
+            )
+        """)
 
         await _ensure_column(conn, "staff_stats", "calendar_ym", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
@@ -97,3 +119,6 @@ async def init_db() -> None:
         await _ensure_column(conn, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
         await conn.commit()
+```[cite: 9]
+
+---
