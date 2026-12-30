@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 
 import config as cfg
 import db
+from suggestion_card import fetch_avatar_bytes, render_suggestion_card
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -48,14 +49,13 @@ _log_backoff_until: dict[int, float] = {}
 
 def _get_image_exempt_channels() -> set[int]:
     channels: set[int] = {PHOTO_EXEMPT_CHANNEL_ID}
-    for attr in ("IMAGE_EXEMPT_CHANNELS",):
-        configured = getattr(cfg, attr, None)
-        if configured:
-            for item in configured:
-                try:
-                    channels.add(int(item))
-                except (TypeError, ValueError):
-                    pass
+    configured = getattr(cfg, "IMAGE_EXEMPT_CHANNELS", None)
+    if configured:
+        for item in configured:
+            try:
+                channels.add(int(item))
+            except (TypeError, ValueError):
+                pass
     ch_gif_photos = getattr(cfg, "CH_GIF_PHOTOS", None)
     if ch_gif_photos:
         try:
@@ -81,6 +81,7 @@ def _embed_signature(embed: discord.Embed) -> str:
             "description": embed.description or "",
             "color": embed.color.value if embed.color else 0,
             "footer": embed.footer.text if embed.footer else "",
+            "thumb": embed.thumbnail.url if embed.thumbnail else "",
         },
         ensure_ascii=False,
     )
@@ -345,8 +346,9 @@ def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
         title=f"🏆 TOP {limit} ADMINISTRACJI — COMBOHUB.PL",
         description="\n".join(lines) or "Brak danych",
         color=discord.Color.gold(),
+        timestamp=now_pl(),
     )
-    embed.set_footer(text="Reset topki w każdą niedzielę o 23:59 | Cel: 100%")
+    embed.set_footer(text=f"Reset topki w każdą niedzielę o 23:59 | Cel: 100% • {now_pl().strftime('%d.%m.%Y %H:%M')}")
     return embed
 
 
@@ -362,7 +364,8 @@ def build_stat_embed(
     day_of_month: int,
     total_days: int,
 ) -> discord.Embed:
-    return discord.Embed(
+    now = now_pl()
+    embed = discord.Embed(
         title="👑 TWOJE STATYSTYKI 👑",
         description=(
             f"**Nick:** `{member.display_name}`\n"
@@ -376,7 +379,14 @@ def build_stat_embed(
             f"{render_calendar_box(cal, day_of_month, total_days)}"
         ),
         color=discord.Color.green() if d_pct >= 100 else discord.Color.orange(),
+        timestamp=now,
     )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(
+        text=f"COMBOHUB.PL • Zaktualizowano: {now.strftime('%d.%m.%Y %H:%M')}",
+        icon_url=member.guild.icon.url if member.guild and member.guild.icon else None,
+    )
+    return embed
 
 
 def build_ticket_embed(
@@ -434,6 +444,93 @@ async def build_media_changelog_embed(conn, now: datetime.datetime) -> discord.E
     )
     embed.set_footer(text=f"Reset codziennie 00:00 • {now.strftime('%d.%m.%Y')}")
     return embed
+
+
+# ---------------- KARTA PROPOZYCJI + GŁOSOWANIE ----------------
+async def _handle_suggestion_vote(interaction: discord.Interaction, vote_type: str):
+    if not interaction.message:
+        return
+    await _safe_defer(interaction, ephemeral=True)
+    async with _db_lock:
+        async with _open_db() as conn:
+            cur = await conn.execute(
+                """SELECT id, author_name, author_avatar_url, content, created_at_str
+                   FROM suggestions WHERE message_id = ?""",
+                (interaction.message.id,),
+            )
+            s_row = await cur.fetchone()
+            if not s_row:
+                await _safe_followup(interaction, "❌ Nie znaleziono tej propozycji w bazie.", ephemeral=True)
+                return
+            s_id, author_name, avatar_url, content, created_at_str = s_row
+
+            v_cur = await conn.execute(
+                "SELECT vote FROM suggestion_votes WHERE suggestion_id = ? AND user_id = ?",
+                (s_id, interaction.user.id),
+            )
+            existing = await v_cur.fetchone()
+            if existing and existing[0] == vote_type:
+                await conn.execute(
+                    "DELETE FROM suggestion_votes WHERE suggestion_id = ? AND user_id = ?",
+                    (s_id, interaction.user.id),
+                )
+                msg_feedback = "↩️ Cofnięto Twój głos."
+            else:
+                await conn.execute(
+                    """INSERT INTO suggestion_votes (suggestion_id, user_id, vote)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(suggestion_id, user_id) DO UPDATE SET vote = excluded.vote""",
+                    (s_id, interaction.user.id, vote_type),
+                )
+                msg_feedback = "✅ Zagłosowano na **TAK**!" if vote_type == "YES" else "❌ Zagłosowano na **NIE**!"
+
+            c_cur = await conn.execute(
+                """SELECT
+                     SUM(CASE WHEN vote = 'YES' THEN 1 ELSE 0 END),
+                     SUM(CASE WHEN vote = 'NO' THEN 1 ELSE 0 END)
+                   FROM suggestion_votes WHERE suggestion_id = ?""",
+                (s_id,),
+            )
+            counts = await c_cur.fetchone()
+            yes_count = int(counts[0] or 0)
+            no_count = int(counts[1] or 0)
+
+            await conn.execute(
+                "UPDATE suggestions SET yes_count = ?, no_count = ? WHERE id = ?",
+                (yes_count, no_count, s_id),
+            )
+            await conn.commit()
+
+    avatar_bytes = await fetch_avatar_bytes(avatar_url)
+    card_buf = render_suggestion_card(
+        author_name=author_name,
+        content=content,
+        created_at_str=created_at_str,
+        yes_count=yes_count,
+        no_count=no_count,
+        avatar_bytes=avatar_bytes,
+    )
+    try:
+        file = discord.File(card_buf, filename="propozycja.png")
+        await interaction.message.edit(attachments=[file], view=SuggestionVoteView(yes_count, no_count))
+    except discord.HTTPException:
+        pass
+    await _safe_followup(interaction, msg_feedback, ephemeral=True)
+
+
+class SuggestionVoteView(discord.ui.View):
+    def __init__(self, yes_count: int = 0, no_count: int = 0):
+        super().__init__(timeout=None)
+        self.yes_btn.label = f"TAK ({yes_count})"
+        self.no_btn.label = f"NIE ({no_count})"
+
+    @discord.ui.button(label="TAK (0)", style=discord.ButtonStyle.success, emoji="👍", custom_id="suggestion_vote_yes")
+    async def yes_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _handle_suggestion_vote(interaction, "YES")
+
+    @discord.ui.button(label="NIE (0)", style=discord.ButtonStyle.danger, emoji="👎", custom_id="suggestion_vote_no")
+    async def no_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _handle_suggestion_vote(interaction, "NO")
 
 
 async def rebalance_staff_ranks(conn, target_user_id: int, desired_rank: int):
@@ -1781,8 +1878,7 @@ async def _send_initial_staff_stat_embed(guild: discord.Guild, member: discord.M
                 member, d_msgs, d_closed, d_pct, w_pts,
                 str(rank_pos), "", cal, now.day, total_days,
             )
-            files = build_asset_files(embed, use_logo=False, use_banner=False)
-            msg = await ch.send(embed=embed, files=files)
+            msg = await ch.send(embed=embed)
             _last_stat_hash[member.id] = _embed_signature(embed)
             await conn.execute(
                 """UPDATE staff_stats
@@ -1952,6 +2048,7 @@ async def on_ready():
         bot.add_view(TicketControlsView())
         bot.add_view(MediaPanelView())
         bot.add_view(MediaAppView())
+        bot.add_view(SuggestionVoteView())
 
         try:
             await bot.tree.sync()
@@ -1981,6 +2078,7 @@ async def on_ready():
     if not weekly_reset_loop.is_running():
         weekly_reset_loop.start()
     print(f"[OK] IMAGE_EXEMPT_CHANNELS={sorted(_get_image_exempt_channels())}")
+    print(f"[OK] CH_SUGGESTIONS={cfg.CH_SUGGESTIONS}")
     print(f"Zalogowano jako {bot.user} (CLIENT_ID={cfg.CLIENT_ID})")
 
 
@@ -2243,7 +2341,6 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        # Kanał 1587114420486537368 (oraz wątki pod nim) pozwala na zdjęcia, GIF-y i linki do mediów
         if not is_image_exempt_channel:
             if has_media:
                 try:
@@ -2331,26 +2428,59 @@ async def on_message(message: discord.Message):
                 )
                 await send_general_log(message.guild, msg_embed, avatar_user=message.author)
 
+    # KANAŁ PROPOZYCJI (1583132558559019048) — NOWA FIOLETOWA KARTA PNG + PRZYCISKI TAK/NIE
     if message.channel.id == cfg.CH_SUGGESTIONS:
+        content_clean = (message.content or "").strip()
+        if not content_clean:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            return
+
+        author = message.author
+        avatar_url = author.display_avatar.url
+        created_at_str = now_pl().strftime("%d.%m.%Y %H:%M")
+
         try:
             await message.delete()
         except discord.HTTPException:
             pass
-        embed = discord.Embed(
-            title="🔍 Propozycja gracza",
-            description=message.content,
-            color=discord.Color.blue(),
-            timestamp=now_pl(),
+
+        avatar_bytes = await fetch_avatar_bytes(avatar_url)
+        card_buf = render_suggestion_card(
+            author_name=author.display_name,
+            content=content_clean,
+            created_at_str=created_at_str,
+            yes_count=0,
+            no_count=0,
+            avatar_bytes=avatar_bytes,
         )
-        embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
-        embed.set_footer(text=f"Autor: {message.author}")
+
         if isinstance(message.channel, discord.TextChannel):
-            msg = await message.channel.send(content=message.author.mention, embed=embed)
-            try:
-                await msg.add_reaction("👍")
-                await msg.add_reaction("👎")
-            except discord.HTTPException:
-                pass
+            file = discord.File(card_buf, filename="propozycja.png")
+            sent = await message.channel.send(
+                file=file,
+                view=SuggestionVoteView(0, 0),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            async with _db_lock:
+                async with _open_db() as conn:
+                    await conn.execute(
+                        """INSERT INTO suggestions
+                           (channel_id, message_id, author_id, author_name, author_avatar_url, content, created_at_str, yes_count, no_count)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)""",
+                        (
+                            message.channel.id,
+                            sent.id,
+                            author.id,
+                            author.display_name,
+                            avatar_url,
+                            content_clean,
+                            created_at_str,
+                        ),
+                    )
+                    await conn.commit()
         return
 
     now = now_pl()
@@ -2902,3 +3032,4 @@ if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Brak DISCORD_TOKEN w .env")
     bot.run(TOKEN)
+```[cite: 6]
