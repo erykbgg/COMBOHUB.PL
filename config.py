@@ -145,6 +145,3 @@ class StaffPointRules:
 
 
 RULES = StaffPointRules()
-```[cite: 7]
-
----
