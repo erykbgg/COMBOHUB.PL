@@ -119,6 +119,3 @@ async def init_db() -> None:
         await _ensure_column(conn, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "media_applications", "status", "TEXT NOT NULL DEFAULT 'OPEN'")
         await conn.commit()
-```[cite: 9]
-
----
