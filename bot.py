@@ -14,13 +14,13 @@ from dotenv import load_dotenv
 
 import config as cfg
 import db
+from mod_logs import ModLogsCog
 from suggestion_card import fetch_avatar_bytes, render_suggestion_card
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 PL_TZ = db.PL_TZ
 
-# Kanał zdjęć/GIF-ów — nigdy nie daje mute za zdjęcia ani GIF-y
 PHOTO_EXEMPT_CHANNEL_ID = 1587114420486537368
 
 intents = discord.Intents.all()
@@ -2049,6 +2049,7 @@ async def on_ready():
         bot.add_view(MediaPanelView())
         bot.add_view(MediaAppView())
         bot.add_view(SuggestionVoteView())
+        await bot.add_cog(ModLogsCog(bot, send_general_log))
 
         try:
             await bot.tree.sync()
@@ -2146,132 +2147,9 @@ async def on_member_join(member: discord.Member):
 
 
 @bot.event
-async def on_member_remove(member: discord.Member):
-    if member.guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(member.guild, discord.AuditLogAction.kick, member.id)
-    actor = entry.user if entry else None
-    kind = "Wyrzucono z serwera (kick)" if actor else "Wyjście z serwera"
-    desc = (
-        f"**Użytkownik:** {member.mention} (`{member.id}`)\n"
-        f"**Nick:** `{member.display_name}`\n"
-        f"**Kto wyrzucił:** {actor.mention if actor else 'opuścił serwer samodzielnie'}"
-    )
-    if entry and entry.reason:
-        desc += f"\n**Powód:** `{entry.reason}`"
-    embed = discord.Embed(
-        title=f"🚪 {kind}",
-        description=desc,
-        color=discord.Color.orange() if actor else discord.Color.dark_grey(),
-        timestamp=now_pl(),
-    )
-    if actor:
-        embed.set_author(name=f"Wyrzucił: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(member.guild, embed, avatar_user=member)
-
-
-@bot.event
-async def on_member_ban(guild: discord.Guild, user: discord.User):
-    if guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(guild, discord.AuditLogAction.ban, user.id)
-    actor = entry.user if entry else None
-    desc = (
-        f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
-        f"**Nałożył ban:** {actor.mention if actor else 'nieznany / bot'}"
-    )
-    if entry and entry.reason:
-        desc += f"\n**Powód:** `{entry.reason}`"
-    embed = discord.Embed(
-        title="🔨 Ban na serwerze",
-        description=desc,
-        color=discord.Color.dark_red(),
-        timestamp=now_pl(),
-    )
-    if actor:
-        embed.set_author(name=f"Zbanował: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(guild, embed, avatar_user=user)
-
-
-@bot.event
-async def on_member_unban(guild: discord.Guild, user: discord.User):
-    if guild.id != cfg.MAIN_GUILD_ID:
-        return
-    entry = await _find_audit_entry(guild, discord.AuditLogAction.unban, user.id)
-    actor = entry.user if entry else None
-    desc = (
-        f"**Użytkownik:** {user.mention} (`{user.id}`)\n"
-        f"**Zdjął ban:** {actor.mention if actor else 'nieznany / bot'}"
-    )
-    if entry and entry.reason:
-        desc += f"\n**Powód:** `{entry.reason}`"
-    embed = discord.Embed(
-        title="🔓 Odbanowano użytkownika",
-        description=desc,
-        color=discord.Color.green(),
-        timestamp=now_pl(),
-    )
-    if actor:
-        embed.set_author(name=f"Odbanował: {actor.display_name}", icon_url=actor.display_avatar.url)
-    await send_general_log(guild, embed, avatar_user=user)
-
-
-@bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     if after.guild.id != cfg.MAIN_GUILD_ID:
         return
-
-    if before.nick != after.nick:
-        entry = await _find_audit_entry(after.guild, discord.AuditLogAction.member_update, after.id)
-        actor = entry.user if entry else None
-        embed = discord.Embed(
-            title="🏷️ Zmiana nicku",
-            description=(
-                f"**Komu zmieniono:** {after.mention} (`{after.id}`)\n"
-                f"**Kto zmienił:** {actor.mention if actor else 'samodzielnie / nieznany'}\n"
-                f"**Nick przed:** `{before.nick or before.name}`\n"
-                f"**Nick po:** `{after.nick or after.name}`"
-                + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-            ),
-            color=discord.Color.teal(),
-            timestamp=now_pl(),
-        )
-        if actor:
-            embed.set_author(name=f"Zmienił: {actor.display_name}", icon_url=actor.display_avatar.url)
-        await send_general_log(after.guild, embed, avatar_user=after)
-
-    if before.timed_out_until != after.timed_out_until:
-        entry = await _find_audit_entry(after.guild, discord.AuditLogAction.member_update, after.id)
-        actor = entry.user if entry else None
-        if after.timed_out_until:
-            until_pl = after.timed_out_until.astimezone(PL_TZ)
-            dur_txt = _format_duration(after.timed_out_until - datetime.datetime.now(datetime.timezone.utc))
-            embed = discord.Embed(
-                title="⏳ Przerwa / Auto-mute (timeout)",
-                description=(
-                    f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
-                    f"**Nałożył:** {actor.mention if actor else 'Auto-mod / bot'}\n"
-                    f"**Na jak długo:** `{dur_txt}`\n"
-                    f"**Koniec przerwy:** `{until_pl.strftime('%d.%m.%Y %H:%M')}`"
-                    + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-                ),
-                color=discord.Color.red(),
-                timestamp=now_pl(),
-            )
-        else:
-            embed = discord.Embed(
-                title="✅ Zdjęto przerwę / mute",
-                description=(
-                    f"**Użytkownik:** {after.mention} (`{after.id}`)\n"
-                    f"**Zdjął:** {actor.mention if actor else 'nieznany / bot'}"
-                    + (f"\n**Powód:** `{entry.reason}`" if entry and entry.reason else "")
-                ),
-                color=discord.Color.green(),
-                timestamp=now_pl(),
-            )
-        if actor:
-            embed.set_author(name=f"Moderator: {actor.display_name}", icon_url=actor.display_avatar.url)
-        await send_general_log(after.guild, embed, avatar_user=after)
 
     before_ids = {r.id for r in before.roles}
     after_ids = {r.id for r in after.roles}
@@ -2428,7 +2306,6 @@ async def on_message(message: discord.Message):
                 )
                 await send_general_log(message.guild, msg_embed, avatar_user=message.author)
 
-    # KANAŁ PROPOZYCJI (1583132558559019048) — NOWA FIOLETOWA KARTA PNG + PRZYCISKI TAK/NIE
     if message.channel.id == cfg.CH_SUGGESTIONS:
         content_clean = (message.content or "").strip()
         if not content_clean:
@@ -2567,7 +2444,6 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     await send_general_log(after.guild, embed, avatar_user=after.author)
 
 
-# ---------------- PĘTLA CO 1 MINUTĘ + 00:00 + RESET NIEDZIELA 23:59 ----------------
 async def _edit_or_send_embed(
     ch: discord.TextChannel,
     msg_id: int | None,
@@ -3032,4 +2908,3 @@ if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Brak DISCORD_TOKEN w .env")
     bot.run(TOKEN)
-```[cite: 6]
