@@ -53,7 +53,10 @@ async def init_db() -> None:
                 author_id INTEGER NOT NULL,
                 category_key TEXT NOT NULL,
                 claimed_by INTEGER,
-                closed INTEGER NOT NULL DEFAULT 0
+                closed INTEGER NOT NULL DEFAULT 0,
+                closed_by INTEGER,
+                close_at INTEGER,
+                transcript_sent INTEGER NOT NULL DEFAULT 0
             )
         """)
         await conn.execute("""
@@ -114,6 +117,9 @@ async def init_db() -> None:
         await _ensure_column(conn, "staff_stats", "calendar_ym", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "staff_stats", "last_reset_date", "TEXT NOT NULL DEFAULT ''")
         await _ensure_column(conn, "staff_stats", "is_active", "INTEGER NOT NULL DEFAULT 1")
+        await _ensure_column(conn, "tickets", "closed_by", "INTEGER")
+        await _ensure_column(conn, "tickets", "close_at", "INTEGER")
+        await _ensure_column(conn, "tickets", "transcript_sent", "INTEGER NOT NULL DEFAULT 0")
         await _ensure_column(conn, "media_applications", "message_id", "INTEGER")
         await _ensure_column(conn, "media_applications", "claimed_by", "INTEGER")
         await _ensure_column(conn, "media_applications", "extra_info", "TEXT NOT NULL DEFAULT ''")
