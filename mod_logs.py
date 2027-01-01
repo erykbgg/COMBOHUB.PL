@@ -39,8 +39,8 @@ class ModLogsCog(commands.Cog):
     ) -> discord.AuditLogEntry | None:
         try:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
-            async for entry in guild.audit_logs(limit=8, action=action):
-                if (now_utc - entry.created_at).total_seconds() > 25:
+            async for entry in guild.audit_logs(limit=10, action=action):
+                if (now_utc - entry.created_at).total_seconds() > 30:
                     continue
                 tid = getattr(entry, "_target_id", None)
                 if target_id is None or tid == target_id:
@@ -55,21 +55,27 @@ class ModLogsCog(commands.Cog):
         *,
         title: str,
         color: discord.Color,
-        target: discord.abc.User,
+        target: discord.abc.User | None,
         actor: discord.abc.User | None,
+        channel: discord.abc.GuildChannel | None = None,
         reason: str | None = None,
         extra_lines: list[str] | None = None,
     ):
         now = datetime.datetime.now(PL_TZ)
-        lines = [
-            f"**Użytkownik:** {target.mention} (`{target.id}`)",
-            f"**Przez kogo:** {actor.mention if actor else 'System / AutoMod / nieznany'}"
-            + (f" (`{actor.id}`)" if actor else ""),
-        ]
+        lines: list[str] = []
+        if target is not None:
+            lines.append(f"**Kogo / Cel:** {target.mention} (`{target.id}`)")
+        lines.append(
+            f"**Kto (wykonawca):** {actor.mention if actor else 'System / AutoMod / nieznany'}"
+            + (f" (`{actor.id}`)" if actor else "")
+        )
+        if channel is not None:
+            lines.append(f"**Gdzie / Kanał:** {channel.mention} (`{channel.id}`)")
         if reason:
             lines.append(f"**Powód:** `{reason}`")
         if extra_lines:
             lines.extend(extra_lines)
+        lines.append(f"**Czas:** `{now.strftime('%d.%m.%Y %H:%M:%S')}`")
 
         embed = discord.Embed(
             title=title,
@@ -77,9 +83,10 @@ class ModLogsCog(commands.Cog):
             color=color,
             timestamp=now,
         )
-        embed.set_thumbnail(url=target.display_avatar.url)
-        if actor:
-            embed.set_author(name=f"Moderator: {actor.display_name}", icon_url=actor.display_avatar.url)
+        if target is not None:
+            embed.set_thumbnail(url=target.display_avatar.url)
+        if actor is not None:
+            embed.set_author(name=f"Wykonawca: {actor.display_name}", icon_url=actor.display_avatar.url)
         await self.send_log_fn(guild, embed, avatar_user=target)
 
     @commands.Cog.listener()
@@ -94,6 +101,7 @@ class ModLogsCog(commands.Cog):
             target=user,
             actor=entry.user if entry else None,
             reason=entry.reason if entry else None,
+            extra_lines=[f"**Nick / Tag:** `{user}`"],
         )
 
     @commands.Cog.listener()
@@ -108,6 +116,7 @@ class ModLogsCog(commands.Cog):
             target=user,
             actor=entry.user if entry else None,
             reason=entry.reason if entry else None,
+            extra_lines=[f"**Nick / Tag:** `{user}`"],
         )
 
     @commands.Cog.listener()
@@ -116,6 +125,7 @@ class ModLogsCog(commands.Cog):
             return
         entry = await self._find_audit_entry(member.guild, discord.AuditLogAction.kick, member.id)
         actor = entry.user if entry else None
+        roles_txt = ", ".join(r.mention for r in member.roles if r.id != member.guild.default_role.id)[:800] or "brak"
         await self.log_action(
             member.guild,
             title="🚪 Wyrzucono z serwera (kick)" if actor else "🚪 Wyjście z serwera",
@@ -123,7 +133,11 @@ class ModLogsCog(commands.Cog):
             target=member,
             actor=actor,
             reason=entry.reason if (entry and entry.reason) else None,
-            extra_lines=[f"**Nick:** `{member.display_name}`"],
+            extra_lines=[
+                f"**Nick:** `{member.display_name}`",
+                f"**Role w chwili wyjścia:** {roles_txt}",
+                f"**Liczba osób po wyjściu:** `{member.guild.member_count or 0}`",
+            ],
         )
 
     @commands.Cog.listener()
@@ -175,6 +189,90 @@ class ModLogsCog(commands.Cog):
                     reason=entry.reason if entry else None,
                 )
 
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ):
+        if member.guild.id != cfg.MAIN_GUILD_ID or member.bot:
+            return
+        if before.channel == after.channel:
+            return
+
+        entry = await self._find_audit_entry(member.guild, discord.AuditLogAction.member_disconnect, member.id)
+        if before.channel and not after.channel:
+            await self.log_action(
+                member.guild,
+                title="🎙️ Rozłączono z kanału głosowego",
+                color=discord.Color.dark_grey(),
+                target=member,
+                actor=entry.user if entry else member,
+                channel=before.channel,
+                extra_lines=[f"**Kanał:** `{before.channel.name}`"],
+            )
+        elif not before.channel and after.channel:
+            await self.log_action(
+                member.guild,
+                title="🎙️ Dołączono do kanału głosowego",
+                color=discord.Color.green(),
+                target=member,
+                actor=member,
+                channel=after.channel,
+                extra_lines=[f"**Kanał:** `{after.channel.name}`"],
+            )
+        elif before.channel and after.channel:
+            move_entry = await self._find_audit_entry(member.guild, discord.AuditLogAction.member_move, member.id)
+            await self.log_action(
+                member.guild,
+                title="🎙️ Przeniesiono między kanałami głosowymi",
+                color=discord.Color.blurple(),
+                target=member,
+                actor=move_entry.user if move_entry else member,
+                channel=after.channel,
+                extra_lines=[
+                    f"**Z kanału:** {before.channel.mention} (`{before.channel.id}`)",
+                    f"**Na kanał:** {after.channel.mention} (`{after.channel.id}`)",
+                ],
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        if channel.guild.id != cfg.MAIN_GUILD_ID:
+            return
+        entry = await self._find_audit_entry(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+        await self.log_action(
+            channel.guild,
+            title="📁 Utworzono kanał",
+            color=discord.Color.green(),
+            target=None,
+            actor=entry.user if entry else None,
+            channel=channel,
+            extra_lines=[
+                f"**Nazwa:** `{channel.name}`",
+                f"**Kategoria:** `{channel.category.name if channel.category else 'brak'}`",
+            ],
+        )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        if channel.guild.id != cfg.MAIN_GUILD_ID:
+            return
+        entry = await self._find_audit_entry(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+        await self.log_action(
+            channel.guild,
+            title="🗑️ Usunięto kanał",
+            color=discord.Color.red(),
+            target=None,
+            actor=entry.user if entry else None,
+            channel=None,
+            extra_lines=[
+                f"**Nazwa:** `{channel.name}` (`{channel.id}`)",
+                f"**Kategoria:** `{channel.category.name if channel.category else 'brak'}`",
+            ],
+        )
+
     @app_commands.command(name="backup_nadaj", description="Rejestruje i loguje nadanie backupu graczowi")
     @app_commands.describe(
         gracz="Gracz na Discordzie",
@@ -202,6 +300,7 @@ class ModLogsCog(commands.Cog):
             color=discord.Color.blurple(),
             target=gracz,
             actor=interaction.user,
+            channel=interaction.channel if isinstance(interaction.channel, discord.abc.GuildChannel) else None,
             reason=powod,
             extra_lines=[
                 f"**Nick MC:** `{nick_mc}`",
