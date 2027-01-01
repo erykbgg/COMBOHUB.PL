@@ -62,10 +62,22 @@ GIF_LINK_PATTERNS = (
     "media.giphy.com/",
     "i.giphy.com/",
     ".gif",
-    ".webp",
-    ".png",
-    ".jpg",
-    ".jpeg",
+)
+
+TICKET_ALLOWED_LINK_DOMAINS = (
+    "medal.tv",
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "streamable.com",
+    "imgur.com",
+    "i.imgur.com",
+    "gyazo.com",
+    "prnt.sc",
+    "discord.com",
+    "discordapp.com",
 )
 
 LOG_MESSAGE_CREATE = os.getenv("LOG_MESSAGE_CREATE", "false").lower() in ("1", "true", "yes", "tak")
@@ -75,6 +87,9 @@ LOG_PING_EVENTS = os.getenv("LOG_PING_EVENTS", "true").lower() in ("1", "true", 
 SYNC_INTERVAL_MINUTES = _env_int("SYNC_INTERVAL_MINUTES", 1)
 
 CAT_ADMIN_STATS = 1583252768339271818
+CAT_CLOSED_TICKETS = _env_int("CAT_CLOSED_TICKETS", 1588671047069335705)
+TICKET_CLOSE_DELAY_HOURS = _env_int("TICKET_CLOSE_DELAY_HOURS", 12)
+
 TICKET_CATEGORIES = {
     "unban": ("Niesłuszny ban", "Zostałeś niesłusznie zbanowany?", "⚖️", 1583228919316746271),
     "report": ("Zgłoś gracza", "Pewien gracz wydaje ci się podejrzany?", "🚨", 1583229693434273952),
