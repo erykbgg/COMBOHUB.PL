@@ -59,6 +59,7 @@ async def init_db() -> None:
                 transcript_sent INTEGER NOT NULL DEFAULT 0
             )
         """)
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_author_closed ON tickets(author_id, closed)")
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS ticket_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
