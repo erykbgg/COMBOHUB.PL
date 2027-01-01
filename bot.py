@@ -3357,6 +3357,3 @@ if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Brak DISCORD_TOKEN w .env")
     bot.run(TOKEN)
-```[cite: 13, 14, 15]
-
-Po podmianie plików zrestartuj bota i wyślij nowy panel przez `/panel tickety`, żeby odświeżył się opis i motyw.
