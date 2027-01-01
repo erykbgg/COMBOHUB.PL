@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import time
 import discord
 from discord import app_commands
@@ -22,6 +23,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 PL_TZ = db.PL_TZ
 
 PHOTO_EXEMPT_CHANNEL_ID = 1587114420486537368
+URL_RE = re.compile(r"https?://[^\s<>]+|www\.[^\s<>]+", re.IGNORECASE)
 
 intents = discord.Intents.all()
 bot = commands.Bot(command_prefix="!", intents=intents)
@@ -72,6 +74,52 @@ def _is_image_exempt_message(message: discord.Message) -> bool:
     if parent_id is not None:
         ids.add(parent_id)
     return bool(ids & exempt)
+
+
+async def _is_open_ticket_channel(channel_id: int) -> bool:
+    async with _db_lock:
+        async with _open_db() as conn:
+            cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (channel_id,))
+            row = await cur.fetchone()
+    return bool(row and not row[0])
+
+
+def _has_gif_attachment_or_link(message: discord.Message) -> bool:
+    has_gif_att = any(
+        (att.content_type and att.content_type.lower() == "image/gif")
+        or att.filename.lower().endswith(".gif")
+        for att in message.attachments
+    )
+    if has_gif_att:
+        return True
+    content_lower = (message.content or "").lower()
+    return any(pat in content_lower for pat in cfg.GIF_LINK_PATTERNS)
+
+
+def _has_image_or_gif_link(message: discord.Message) -> bool:
+    has_attachment = any(
+        (att.content_type and att.content_type.startswith("image/"))
+        or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+        for att in message.attachments
+    )
+    if has_attachment:
+        return True
+    return _has_gif_attachment_or_link(message)
+
+
+def _has_disallowed_ticket_link(content: str) -> bool:
+    lower = (content or "").lower()
+    urls = URL_RE.findall(lower)
+    allowed_domains = getattr(cfg, "TICKET_ALLOWED_LINK_DOMAINS", ())
+    for raw_url in urls:
+        cleaned = raw_url.removeprefix("https://").removeprefix("http://").removeprefix("www.")
+        host = cleaned.split("/", 1)[0].split("?", 1)[0]
+        if any(host == d or host.endswith("." + d) for d in allowed_domains):
+            continue
+        return True
+    if not urls and any(inv in lower for inv in ("discord.gg/", "discord.com/invite/", "discordapp.com/invite/")):
+        return True
+    return False
 
 
 def _embed_signature(embed: discord.Embed) -> str:
@@ -272,18 +320,6 @@ def is_staff_exempt_from_automod(member: discord.abc.User) -> bool:
     return any(r.id == cfg.ROLE_STAFF_MAIN for r in member.roles)
 
 
-def _has_image_or_gif_link(message: discord.Message) -> bool:
-    has_attachment = any(
-        (att.content_type and att.content_type.startswith("image/"))
-        or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
-        for att in message.attachments
-    )
-    if has_attachment:
-        return True
-    content_lower = (message.content or "").lower()
-    return any(pat in content_lower for pat in cfg.GIF_LINK_PATTERNS)
-
-
 def _normalize_calendar(cal_json: str | None, total_days: int) -> list[str]:
     try:
         raw = json.loads(cal_json or "[]")
@@ -444,6 +480,70 @@ async def build_media_changelog_embed(conn, now: datetime.datetime) -> discord.E
     )
     embed.set_footer(text=f"Reset codziennie 00:00 • {now.strftime('%d.%m.%Y')}")
     return embed
+
+
+async def _finalize_ticket_close(guild: discord.Guild, channel_id: int) -> None:
+    lock = _get_channel_lock(channel_id)
+    async with lock:
+        async with _db_lock:
+            async with _open_db() as conn:
+                cur = await conn.execute(
+                    """SELECT author_id, category_key, claimed_by, closed_by, transcript_sent
+                       FROM tickets WHERE channel_id = ?""",
+                    (channel_id,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return
+                author_id, cat_key, claimed_by, closed_by, transcript_sent = row
+
+                cur_msgs = await conn.execute(
+                    "SELECT username, content, created_at FROM ticket_messages WHERE channel_id = ? ORDER BY id ASC",
+                    (channel_id,),
+                )
+                msgs = await cur_msgs.fetchall()
+                cur_cnt = await conn.execute(
+                    "SELECT username, COUNT(*) FROM ticket_messages WHERE channel_id = ? GROUP BY user_id",
+                    (channel_id,),
+                )
+                counts = await cur_cnt.fetchall()
+
+                if not transcript_sent:
+                    await conn.execute("UPDATE tickets SET transcript_sent = 1 WHERE channel_id = ?", (channel_id,))
+                    await conn.commit()
+
+        ch = guild.get_channel(channel_id)
+        ch_name = ch.name if isinstance(ch, discord.TextChannel) else f"ticket-{channel_id}"
+
+        if not transcript_sent:
+            cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
+            counts_txt = "\n".join(f"• {u}: {c}" for u, c in counts) or "Brak"
+            transcript = "\n".join(f"[{t}] {u}: {c}" for u, c, t in msgs)[-3200:] or "Brak wiadomości"
+            author_obj = guild.get_member(author_id)
+            closer_obj = guild.get_member(closed_by) if closed_by else None
+
+            embed = discord.Embed(
+                title=f"📁 Zamknięto ticket (po {cfg.TICKET_CLOSE_DELAY_HOURS}h) — {ch_name}",
+                description=(
+                    f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
+                    f"**Autor:** <@{author_id}> (`{author_id}`)\n"
+                    f"**Przejął:** {f'<@{claimed_by}>' if claimed_by else 'brak'}\n"
+                    f"**Zamknął:** {f'<@{closed_by}>' if closed_by else 'brak'}\n\n"
+                    f"**Licznik wiadomości:**\n{counts_txt}\n\n"
+                    f"**Transkrypcja:**\n```{transcript}```"
+                ),
+                color=discord.Color.red(),
+                timestamp=now_pl(),
+            )
+            if closer_obj:
+                embed.set_author(name=f"Zamknął: {closer_obj.display_name}", icon_url=closer_obj.display_avatar.url)
+            await send_ticket_log(guild, embed, avatar_user=author_obj or closer_obj)
+
+        if isinstance(ch, discord.TextChannel):
+            try:
+                await ch.delete(reason=f"Ticket zamknięty po {cfg.TICKET_CLOSE_DELAY_HOURS}h")
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
 
 
 # ---------------- KARTA PROPOZYCJI + GŁOSOWANIE ----------------
@@ -798,7 +898,9 @@ class BaseTicketModal(discord.ui.Modal):
         async with _db_lock:
             async with _open_db() as conn:
                 await conn.execute(
-                    "INSERT OR REPLACE INTO tickets (channel_id, author_id, category_key, claimed_by, closed) VALUES (?, ?, ?, NULL, 0)",
+                    """INSERT OR REPLACE INTO tickets
+                       (channel_id, author_id, category_key, claimed_by, closed, closed_by, close_at, transcript_sent)
+                       VALUES (?, ?, ?, NULL, 0, NULL, NULL, 0)""",
                     (channel.id, interaction.user.id, self.cat_key),
                 )
                 await conn.commit()
@@ -951,7 +1053,7 @@ class TicketControlsView(discord.ui.View):
                 )
                 row = await cur.fetchone()
                 if not row or row[1]:
-                    await _safe_reply(interaction, "❌ Ticket jest zamknięty.", ephemeral=True)
+                    await _safe_reply(interaction, "❌ Ticket jest już zamknięty.", ephemeral=True)
                     return
                 if row[0] is not None:
                     await _safe_reply(interaction, f"❌ Ticket już przejął <@{row[0]}>.", ephemeral=True)
@@ -1034,6 +1136,8 @@ class TicketControlsView(discord.ui.View):
         now = now_pl()
         today_str = now.strftime("%Y-%m-%d")
         cur_ym = ym_key(now)
+        close_dt = now + datetime.timedelta(hours=cfg.TICKET_CLOSE_DELAY_HOURS)
+        close_ts = int(close_dt.timestamp())
 
         async with _db_lock:
             async with _open_db() as conn:
@@ -1043,20 +1147,15 @@ class TicketControlsView(discord.ui.View):
                 )
                 row = await cur.fetchone()
                 if not row or row[0]:
-                    await _safe_followup(interaction, "ℹ️ Ten ticket jest już zamknięty.", ephemeral=True)
+                    await _safe_followup(interaction, "ℹ️ Ten ticket jest już w trakcie zamykania lub zamknięty.", ephemeral=True)
                     return
                 _, author_id, cat_key, claimed_by = row
-                await conn.execute("UPDATE tickets SET closed = 1 WHERE channel_id = ?", (interaction.channel.id,))
-                cur_msgs = await conn.execute(
-                    "SELECT username, content, created_at FROM ticket_messages WHERE channel_id = ? ORDER BY id ASC",
-                    (interaction.channel.id,),
+                await conn.execute(
+                    """UPDATE tickets
+                       SET closed = 1, closed_by = ?, close_at = ?, transcript_sent = 0
+                       WHERE channel_id = ?""",
+                    (interaction.user.id, close_ts, interaction.channel.id),
                 )
-                msgs = await cur_msgs.fetchall()
-                cur_cnt = await conn.execute(
-                    "SELECT username, COUNT(*) FROM ticket_messages WHERE channel_id = ? GROUP BY user_id",
-                    (interaction.channel.id,),
-                )
-                counts = await cur_cnt.fetchall()
                 await conn.execute(
                     "INSERT OR IGNORE INTO staff_stats (user_id, calendar_ym, last_reset_date, is_active) VALUES (?, ?, ?, 1)",
                     (interaction.user.id, cur_ym, today_str),
@@ -1085,34 +1184,57 @@ class TicketControlsView(discord.ui.View):
             except discord.HTTPException:
                 pass
 
-        await _safe_followup(interaction, "🔒 Ticket zamknie się za 5 sekund...", ephemeral=False)
-        asyncio.create_task(_sync_guild_stats_and_top(interaction.guild, run_day_rollover=False))
-
-        cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
-        counts_txt = "\n".join(f"• {u}: {c}" for u, c in counts) or "Brak"
-        transcript = "\n".join(f"[{t}] {u}: {c}" for u, c, t in msgs)[-3200:] or "Brak wiadomości"
-        author_obj = interaction.guild.get_member(author_id)
-        embed = discord.Embed(
-            title=f"📁 Zamknięto ticket — {interaction.channel.name}",
-            description=(
-                f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
-                f"**Autor:** <@{author_id}> (`{author_id}`)\n"
-                f"**Przejął:** {f'<@{claimed_by}>' if claimed_by else 'brak'}\n"
-                f"**Zamknął:** {interaction.user.mention} (`{interaction.user.id}`)\n\n"
-                f"**Licznik wiadomości:**\n{counts_txt}\n\n"
-                f"**Transkrypcja:**\n```{transcript}```"
-            ),
-            color=discord.Color.red(),
-            timestamp=now_pl(),
+        closed_cat = interaction.guild.get_channel(cfg.CAT_CLOSED_TICKETS)
+        new_overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {}
+        for target, ow in interaction.channel.overwrites.items():
+            copied = discord.PermissionOverwrite(
+                view_channel=ow.view_channel,
+                read_message_history=True if ow.read_message_history is not False else True,
+                send_messages=False,
+            )
+            new_overwrites[target] = copied
+        new_overwrites[interaction.guild.default_role] = discord.PermissionOverwrite(
+            view_channel=False,
+            send_messages=False,
+            read_message_history=True,
         )
-        embed.set_author(name=f"Zamknął: {interaction.user.display_name}", icon_url=interaction.user.display_avatar.url)
-        await send_ticket_log(interaction.guild, embed, avatar_user=author_obj or interaction.user)
+        if interaction.guild.me:
+            new_overwrites[interaction.guild.me] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                manage_channels=True,
+                manage_roles=True,
+            )
 
-        await asyncio.sleep(5)
         try:
-            await interaction.channel.delete(reason=f"Ticket zamknięty przez {interaction.user}")
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await interaction.channel.edit(
+                category=closed_cat if isinstance(closed_cat, discord.CategoryChannel) else interaction.channel.category,
+                overwrites=new_overwrites,
+                sync_permissions=False,
+                reason=f"Ticket zamknięty przez {interaction.user} — auto-zamknięcie za {cfg.TICKET_CLOSE_DELAY_HOURS}h",
+            )
+        except discord.HTTPException:
             pass
+
+        close_embed = discord.Embed(
+            title=f"🔒 Ticket zamknięty przez {interaction.user.display_name}",
+            description=(
+                f"**Zamknął:** {interaction.user.mention} (`{interaction.user.id}`)\n"
+                f"**Status:** Przeniesiono do kategorii zamkniętych ticketów, pisanie zablokowane.\n"
+                f"**Automatyczne zamknięcie i logi:** <t:{close_ts}:R> (`{close_dt.strftime('%d.%m.%Y %H:%M')}`)\n"
+                f"**Podgląd:** Kanał pozostaje widoczny do obejrzenia przez **{cfg.TICKET_CLOSE_DELAY_HOURS}h**."
+            ),
+            color=discord.Color.orange(),
+            timestamp=now,
+        )
+        await interaction.channel.send(embed=close_embed)
+        await _safe_followup(
+            interaction,
+            f"🔒 Ticket zamknięty przez {interaction.user.mention}. Zostanie całkowicie zamknięty za **{cfg.TICKET_CLOSE_DELAY_HOURS}h** (norma i punkty naliczone).",
+            ephemeral=True,
+        )
+        asyncio.create_task(_sync_guild_stats_and_top(interaction.guild, run_day_rollover=False))
 
 
 class TicketSelect(discord.ui.Select):
@@ -2076,10 +2198,12 @@ async def on_ready():
     if not sync_loop.is_running():
         sync_loop.change_interval(minutes=max(1, cfg.SYNC_INTERVAL_MINUTES))
         sync_loop.start()
+    if not pending_ticket_close_loop.is_running():
+        pending_ticket_close_loop.start()
     if not weekly_reset_loop.is_running():
         weekly_reset_loop.start()
     print(f"[OK] IMAGE_EXEMPT_CHANNELS={sorted(_get_image_exempt_channels())}")
-    print(f"[OK] CH_SUGGESTIONS={cfg.CH_SUGGESTIONS}")
+    print(f"[OK] CH_SUGGESTIONS={cfg.CH_SUGGESTIONS} | CAT_CLOSED_TICKETS={cfg.CAT_CLOSED_TICKETS}")
     print(f"Zalogowano jako {bot.user} (CLIENT_ID={cfg.CLIENT_ID})")
 
 
@@ -2188,10 +2312,10 @@ async def on_message(message: discord.Message):
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
     is_image_exempt_channel = _is_image_exempt_message(message)
+    is_open_ticket = await _is_open_ticket_channel(message.channel.id) if is_main_guild else False
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = (message.content or "").lower()
-        has_media = _has_image_or_gif_link(message)
 
         if any(w in content_lower for w in cfg.BANNED_WORDS):
             try:
@@ -2219,7 +2343,61 @@ async def on_message(message: discord.Message):
             await send_general_log(message.guild, embed, avatar_user=message.author)
             return
 
-        if not is_image_exempt_channel:
+        if is_open_ticket:
+            if _has_gif_attachment_or_link(message):
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                timeout_applied = False
+                try:
+                    if isinstance(message.author, discord.Member):
+                        await message.author.timeout(datetime.timedelta(minutes=10), reason="Auto-mute: GIF na tickecie")
+                        timeout_applied = True
+                except discord.Forbidden:
+                    pass
+                embed = discord.Embed(
+                    title="🎞️ Auto-mute — GIF na tickecie",
+                    description=(
+                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kara:** `10 min` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, embed, avatar_user=message.author)
+                return
+
+            if _has_disallowed_ticket_link(message.content or ""):
+                try:
+                    await message.delete()
+                except discord.HTTPException:
+                    pass
+                timeout_applied = False
+                try:
+                    if isinstance(message.author, discord.Member):
+                        await message.author.timeout(datetime.timedelta(hours=1), reason="Auto-mute: niedozwolony link na tickecie")
+                        timeout_applied = True
+                except discord.Forbidden:
+                    pass
+                embed = discord.Embed(
+                    title="🔗 Auto-mute — niedozwolony link na tickecie",
+                    description=(
+                        f"**Użytkownik:** {message.author.mention} (`{message.author.id}`)\n"
+                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kara:** `1h` {'(nadano)' if timeout_applied else '(brak uprawnień)'}\n"
+                        f"**Treść:**\n{message.content[:1000] or '*brak*'}"
+                    ),
+                    color=discord.Color.orange(),
+                    timestamp=now_pl(),
+                )
+                await send_general_log(message.guild, embed, avatar_user=message.author)
+                return
+
+        elif not is_image_exempt_channel:
+            has_media = _has_image_or_gif_link(message)
             if has_media:
                 try:
                     await message.delete()
@@ -2654,6 +2832,24 @@ async def _run_sync_once():
 @tasks.loop(minutes=1)
 async def sync_loop():
     await _run_sync_once()
+
+
+@tasks.loop(seconds=60)
+async def pending_ticket_close_loop():
+    guild = bot.get_guild(cfg.MAIN_GUILD_ID)
+    if not guild:
+        return
+    now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    async with _db_lock:
+        async with _open_db() as conn:
+            cur = await conn.execute(
+                """SELECT channel_id FROM tickets
+                   WHERE closed = 1 AND close_at IS NOT NULL AND close_at <= ?""",
+                (now_ts,),
+            )
+            due_ids = [r[0] for r in await cur.fetchall()]
+    for ch_id in due_ids:
+        await _finalize_ticket_close(guild, ch_id)
 
 
 @tasks.loop(seconds=30)
