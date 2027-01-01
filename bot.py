@@ -76,12 +76,33 @@ def _is_image_exempt_message(message: discord.Message) -> bool:
     return bool(ids & exempt)
 
 
-async def _is_open_ticket_channel(channel_id: int) -> bool:
+async def _get_ticket_state(channel_id: int) -> tuple[bool, int | None] | None:
     async with _db_lock:
         async with _open_db() as conn:
-            cur = await conn.execute("SELECT closed FROM tickets WHERE channel_id = ?", (channel_id,))
+            cur = await conn.execute(
+                "SELECT closed, closed_by FROM tickets WHERE channel_id = ?",
+                (channel_id,),
+            )
             row = await cur.fetchone()
-    return bool(row and not row[0])
+    if not row:
+        return None
+    return (bool(row[0]), row[1])
+
+
+async def _is_open_ticket_channel(channel_id: int) -> bool:
+    state = await _get_ticket_state(channel_id)
+    return bool(state is not None and not state[0])
+
+
+async def _count_open_tickets_for_user(user_id: int) -> int:
+    async with _db_lock:
+        async with _open_db() as conn:
+            cur = await conn.execute(
+                "SELECT COUNT(*) FROM tickets WHERE author_id = ? AND closed = 0",
+                (user_id,),
+            )
+            row = await cur.fetchone()
+    return int(row[0] or 0) if row else 0
 
 
 def _has_gif_attachment_or_link(message: discord.Message) -> bool:
@@ -432,24 +453,24 @@ def build_ticket_embed(
     claimed_by: int | None = None,
     cat_emoji: str = "🎫",
 ) -> discord.Embed:
-    status = (
-        f"Przejęty przez <@{claimed_by}> (widzi autor, przejmujący oraz <@&{cfg.ROLE_TICKET_STAR}>)"
+    status_line = (
+        f"🟢 Przejęty przez <@{claimed_by}> (widzi autor, <@{claimed_by}> oraz <@&{cfg.ROLE_TICKET_STAR}>)"
         if claimed_by
-        else "Oczekuje na przejęcie (widoczny dla Administracji)"
+        else "🟣 Oczekuje na przejęcie (widoczny dla Administracji)"
     )
     embed = discord.Embed(
-        title=f"{cat_emoji} Ticket — {cat_name}",
+        title=f"{cat_emoji} Ticket • {cat_name}",
         description=(
-            f"**Autor:** {author.mention} (`{author}`)\n"
-            f"**Status:** {status}\n"
-            f"**Data otwarcia:** `{now_pl().strftime('%d.%m.%Y %H:%M')}`"
+            f"**Autor:** {author.mention} (`{author.id}`)\n"
+            f"**Status:** {status_line}\n"
+            f"**Otwarto:** `{now_pl().strftime('%d.%m.%Y %H:%M')}`"
         ),
-        color=discord.Color.purple(),
+        color=discord.Color.blurple() if claimed_by else discord.Color.from_rgb(139, 92, 246),
         timestamp=now_pl(),
     )
     for label, value in fields_summary:
-        embed.add_field(name=label, value=value[:1024], inline=False)
-    embed.set_footer(text="ComboHub.pl • Centrum Pomocy")
+        embed.add_field(name=f"▸ {label}", value=value[:1024], inline=False)
+    embed.set_footer(text=f"ComboHub.pl • Max {cfg.MAX_OPEN_TICKETS_PER_USER} otwarte tickety na osobę")
     return embed
 
 
@@ -877,6 +898,15 @@ class BaseTicketModal(discord.ui.Modal):
             return
         await _safe_defer(interaction, ephemeral=True)
 
+        open_count = await _count_open_tickets_for_user(interaction.user.id)
+        if open_count >= cfg.MAX_OPEN_TICKETS_PER_USER:
+            await _safe_followup(
+                interaction,
+                f"❌ Możesz mieć maksymalnie **{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety naraz. Zamknij obecne zgłoszenie przed utworzeniem nowego.",
+                ephemeral=True,
+            )
+            return
+
         cat_name, _, cat_emoji, cat_id = _ticket_cat_meta(self.cat_key)
         category = guild.get_channel(cat_id)
 
@@ -915,7 +945,8 @@ class BaseTicketModal(discord.ui.Modal):
             description=(
                 f"**Kategoria:** {cat_emoji} `{cat_name}` (`{self.cat_key}`)\n"
                 f"**Autor:** {interaction.user.mention} (`{interaction.user.id}`)\n"
-                f"**Kanał:** {channel.mention}"
+                f"**Kanał:** {channel.mention} (`{channel.id}`)\n"
+                f"**Aktywne tickety autora:** `{open_count + 1}/{cfg.MAX_OPEN_TICKETS_PER_USER}`"
             ),
             color=discord.Color.green(),
             timestamp=now_pl(),
@@ -1090,7 +1121,7 @@ class TicketControlsView(discord.ui.View):
         cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
         if interaction.message and interaction.message.embeds:
             old_embed = interaction.message.embeds[0]
-            fields = [(f.name, f.value) for f in old_embed.fields]
+            fields = [(f.name.removeprefix("▸ "), f.value) for f in old_embed.fields]
             new_embed = build_ticket_embed(author_member or interaction.user, cat_name, fields, claimed_by=interaction.user.id, cat_emoji=cat_emoji)
             try:
                 await interaction.message.edit(embed=new_embed, view=self)
@@ -1115,6 +1146,7 @@ class TicketControlsView(discord.ui.View):
                 f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
                 f"**Autor:** <@{author_id}> (`{author_id}`)\n"
                 f"**Przejął:** {interaction.user.mention} (`{interaction.user.id}`)\n"
+                f"**Kanał:** {interaction.channel.mention} (`{interaction.channel.id}`)\n"
                 f"**Dostęp:** autor, przejmujący{f', {ticket_star.mention}' if ticket_star else ''}"
             ),
             color=discord.Color.blurple(),
@@ -1191,6 +1223,10 @@ class TicketControlsView(discord.ui.View):
                 view_channel=ow.view_channel,
                 read_message_history=True if ow.read_message_history is not False else True,
                 send_messages=False,
+                send_messages_in_threads=False,
+                create_public_threads=False,
+                create_private_threads=False,
+                add_reactions=False,
             )
             new_overwrites[target] = copied
         new_overwrites[interaction.guild.default_role] = discord.PermissionOverwrite(
@@ -1198,6 +1234,16 @@ class TicketControlsView(discord.ui.View):
             send_messages=False,
             read_message_history=True,
         )
+        for role_id in cfg.STAFF_TICKET_CLAIMERS:
+            role = interaction.guild.get_role(role_id)
+            if role:
+                existing = new_overwrites.get(role)
+                new_overwrites[role] = discord.PermissionOverwrite(
+                    view_channel=existing.view_channel if existing else True,
+                    read_message_history=True,
+                    send_messages=False,
+                    send_messages_in_threads=False,
+                )
         if interaction.guild.me:
             new_overwrites[interaction.guild.me] = discord.PermissionOverwrite(
                 view_channel=True,
@@ -1219,19 +1265,27 @@ class TicketControlsView(discord.ui.View):
 
         close_embed = discord.Embed(
             title=f"🔒 Ticket zamknięty przez {interaction.user.display_name}",
+            description=f"Ticket zostanie usunięty za **{cfg.TICKET_CLOSE_DELAY_HOURS} godzin**.",
+            color=discord.Color.red(),
+            timestamp=now,
+        )
+        await interaction.channel.send(embed=close_embed)
+
+        close_log = discord.Embed(
+            title=f"🔒 Zamknięto ticket — {interaction.channel.name}",
             description=(
                 f"**Zamknął:** {interaction.user.mention} (`{interaction.user.id}`)\n"
-                f"**Status:** Przeniesiono do kategorii zamkniętych ticketów, pisanie zablokowane.\n"
-                f"**Automatyczne zamknięcie i logi:** <t:{close_ts}:R> (`{close_dt.strftime('%d.%m.%Y %H:%M')}`)\n"
-                f"**Podgląd:** Kanał pozostaje widoczny do obejrzenia przez **{cfg.TICKET_CLOSE_DELAY_HOURS}h**."
+                f"**Autor:** <@{author_id}> (`{author_id}`)\n"
+                f"**Kanał:** {interaction.channel.mention} (`{interaction.channel.id}`)\n"
+                f"**Usunięcie:** za **{cfg.TICKET_CLOSE_DELAY_HOURS}h** (<t:{close_ts}:R>)"
             ),
             color=discord.Color.orange(),
             timestamp=now,
         )
-        await interaction.channel.send(embed=close_embed)
+        await send_ticket_log(interaction.guild, close_log, avatar_user=interaction.user)
         await _safe_followup(
             interaction,
-            f"🔒 Ticket zamknięty przez {interaction.user.mention}. Zostanie całkowicie zamknięty za **{cfg.TICKET_CLOSE_DELAY_HOURS}h** (norma i punkty naliczone).",
+            f"🔒 Ticket zamknięty przez {interaction.user.display_name}. Zostanie usunięty za **{cfg.TICKET_CLOSE_DELAY_HOURS} godzin**.",
             ephemeral=True,
         )
         asyncio.create_task(_sync_guild_stats_and_top(interaction.guild, run_day_rollover=False))
@@ -1252,6 +1306,15 @@ class TicketSelect(discord.ui.Select):
         super().__init__(placeholder="🎫 | Wybierz kategorię ticketu...", options=options, custom_id="ticket_select")
 
     async def callback(self, interaction: discord.Interaction):
+        if interaction.user:
+            open_count = await _count_open_tickets_for_user(interaction.user.id)
+            if open_count >= cfg.MAX_OPEN_TICKETS_PER_USER:
+                await _safe_reply(
+                    interaction,
+                    f"❌ Masz już **{open_count}/{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety. Zamknij jeden z nich przed otwarciem kolejnego.",
+                    ephemeral=True,
+                )
+                return
         key = self.values[0]
         modal_cls = TICKET_MODALS.get(key, OtherTicketModal)
         await _safe_send_modal(interaction, modal_cls())
@@ -2312,7 +2375,18 @@ async def on_message(message: discord.Message):
 
     is_main_guild = message.guild.id == cfg.MAIN_GUILD_ID
     is_image_exempt_channel = _is_image_exempt_message(message)
-    is_open_ticket = await _is_open_ticket_channel(message.channel.id) if is_main_guild else False
+    ticket_state = await _get_ticket_state(message.channel.id) if is_main_guild else None
+    is_closed_ticket = bool(ticket_state is not None and ticket_state[0])
+    is_open_ticket = bool(ticket_state is not None and not ticket_state[0])
+
+    if is_main_guild and is_closed_ticket:
+        can_bypass = isinstance(message.author, discord.Member) and message.author.guild_permissions.manage_messages
+        if not can_bypass:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            return
 
     if is_main_guild and not is_staff_exempt_from_automod(message.author):
         content_lower = (message.content or "").lower()
@@ -2457,8 +2531,8 @@ async def on_message(message: discord.Message):
                 title="📣 Ping / wzmianka",
                 description=(
                     f"**Kto spingował:** {message.author.mention} (`{message.author.id}`)\n"
-                    f"**Kanał:** {message.channel.mention}\n"
-                    f"**Cel:** {', '.join(pings[:15])}\n"
+                    f"**Kanał:** {message.channel.mention} (`{message.channel.id}`)\n"
+                    f"**Na kogo / co:** {', '.join(pings[:15])}\n"
                     f"**Treść:**\n{message.content[:900] or '*brak*'}"
                 ),
                 color=discord.Color.gold(),
@@ -2475,7 +2549,7 @@ async def on_message(message: discord.Message):
                     title="💬 Wysłano wiadomość",
                     description=(
                         f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
-                        f"**Kanał:** {message.channel.mention}\n"
+                        f"**Kanał:** {message.channel.mention} (`{message.channel.id}`)\n"
                         f"**Treść:**\n{message.content[:1000] or '*brak*'}"
                         + (f"\n**Załączniki:** `{att_txt}`" if att_txt else "")
                     ),
@@ -2588,7 +2662,7 @@ async def on_message_delete(message: discord.Message):
     attachments_txt = ", ".join(att.filename for att in message.attachments) if message.attachments else ""
     desc = (
         f"**Autor:** {message.author.mention} (`{message.author.id}`)\n"
-        f"**Kanał:** {message.channel.mention}\n"
+        f"**Kanał:** {message.channel.mention} (`{message.channel.id}`)\n"
         f"**Usunął:** {actor.mention if actor else 'autor / nieznany'}\n"
         f"**Treść:**\n{message.content or '*brak*'}"
     )
@@ -2612,7 +2686,7 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
         title="✏️ Edytowano wiadomość",
         description=(
             f"**Autor:** {after.author.mention} (`{after.author.id}`)\n"
-            f"**Kanał:** {after.channel.mention}\n"
+            f"**Kanał:** {after.channel.mention} (`{after.channel.id}`)\n"
             + (f"**Pingi po edycji:** {', '.join(pings_after[:10])}\n" if pings_after else "")
             + f"**Przed:**\n{before.content or '*brak*'}\n**Po:**\n{after.content or '*brak*'}"
         ),
@@ -2933,7 +3007,7 @@ async def panel(interaction: discord.Interaction, typ: str):
             description=(
                 "Wybierz kategorię z listy poniżej, aby otworzyć zgłoszenie.\n\n"
                 + "\n".join(cat_lines)
-                + "\n\nPo przejęciu ticketu przez administratora kanał przechodzi w tryb prywatny."
+                + f"\n\nLimit: max **{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety na osobę."
             ),
             color=discord.Color.purple(),
         )
