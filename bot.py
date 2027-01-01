@@ -94,15 +94,71 @@ async def _is_open_ticket_channel(channel_id: int) -> bool:
     return bool(state is not None and not state[0])
 
 
-async def _count_open_tickets_for_user(user_id: int) -> int:
+async def _cleanup_ghost_ticket(channel_id: int) -> None:
+    """Usuwa z bazy rekord ticketu, którego kanał nie istnieje już na Discordzie."""
+    async with _db_lock:
+        async with _open_db() as conn:
+            await conn.execute("DELETE FROM ticket_messages WHERE channel_id = ?", (channel_id,))
+            await conn.execute("DELETE FROM tickets WHERE channel_id = ?", (channel_id,))
+            await conn.commit()
+
+
+async def _get_user_ticket_counts(guild: discord.Guild | None, user_id: int) -> tuple[int, int, int]:
+    """
+    Zwraca (total_count, open_count, closed_count) dla użytkownika.
+    Liczy WSZYSTKIE tickety w bazie (otwarte + zamknięte czekające na usunięcie po 12h),
+    jednocześnie weryfikując czy kanał nadal istnieje na Discordzie (usuwa 'duchy').
+    """
     async with _db_lock:
         async with _open_db() as conn:
             cur = await conn.execute(
-                "SELECT COUNT(*) FROM tickets WHERE author_id = ? AND closed = 0",
+                "SELECT channel_id, closed FROM tickets WHERE author_id = ?",
                 (user_id,),
             )
-            row = await cur.fetchone()
-    return int(row[0] or 0) if row else 0
+            rows = await cur.fetchall()
+
+    stale_ids: list[int] = []
+    open_count = 0
+    closed_count = 0
+
+    for ch_id, is_closed in rows:
+        exists = True
+        if guild is not None:
+            ch = guild.get_channel(ch_id)
+            if ch is None:
+                try:
+                    ch = await guild.fetch_channel(ch_id)
+                except discord.NotFound:
+                    exists = False
+                except discord.HTTPException:
+                    exists = True
+        if not exists:
+            stale_ids.append(ch_id)
+            continue
+        if is_closed:
+            closed_count += 1
+        else:
+            open_count += 1
+
+    if stale_ids:
+        async with _db_lock:
+            async with _open_db() as conn:
+                for ch_id in stale_ids:
+                    await conn.execute("DELETE FROM ticket_messages WHERE channel_id = ?", (ch_id,))
+                    await conn.execute("DELETE FROM tickets WHERE channel_id = ?", (ch_id,))
+                await conn.commit()
+
+    return (open_count + closed_count, open_count, closed_count)
+
+
+def _format_limit_block_message(total: int, open_cnt: int, closed_cnt: int) -> str:
+    limit = cfg.MAX_TICKETS_PER_USER
+    return (
+        f"❌ Osiągnąłeś limit **{total}/{limit}** ticketów na koncie "
+        f"(otwarte: **{open_cnt}**, zamknięte czekające na usunięcie: **{closed_cnt}**).\n"
+        f"Nowy ticket możesz utworzyć dopiero wtedy, gdy zamknięty kanał zostanie **całkowicie usunięty** "
+        f"(po **{cfg.TICKET_CLOSE_DELAY_HOURS}h** od zamknięcia)."
+    )
 
 
 def _has_gif_attachment_or_link(message: discord.Message) -> bool:
@@ -212,6 +268,15 @@ def _ticket_cat_meta(cat_key: str) -> tuple[str, str, str, int]:
         return meta
     name, desc, cat_id = meta
     return (name, desc, "🎫", cat_id)
+
+
+def _format_ticket_quote_block(text: str) -> str:
+    """Formatuje opis sprawy jako czytelny blok cytatu, żeby nie zlewał się ze sobą."""
+    cleaned = (text or "Brak opisu").strip()
+    if len(cleaned) > 950:
+        cleaned = cleaned[:947] + "..."
+    lines = [f"> {line}" if line.strip() else ">" for line in cleaned.splitlines()]
+    return "\n".join(lines)[:1024]
 
 
 def build_asset_files(
@@ -400,7 +465,7 @@ def build_top_embed(rows: list[tuple[int, int]], limit: int) -> discord.Embed:
         prefix = medals[idx] if idx < 3 else f"**{idx + 1}.**"
         lines.append(f"{prefix} <@{uid}> — `{pts}` pkt")
     embed = discord.Embed(
-        title=f"🏆 TOP {limit} ADMINISTRACJI — COMBOHUB.PL",
+        title=f"🏆 TOP {limit} ADMINISTRACJI — {cfg.BRAND_NAME}",
         description="\n".join(lines) or "Brak danych",
         color=discord.Color.gold(),
         timestamp=now_pl(),
@@ -440,37 +505,75 @@ def build_stat_embed(
     )
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(
-        text=f"COMBOHUB.PL • Zaktualizowano: {now.strftime('%d.%m.%Y %H:%M')}",
+        text=f"{cfg.BRAND_NAME} • Zaktualizowano: {now.strftime('%d.%m.%Y %H:%M')}",
         icon_url=member.guild.icon.url if member.guild and member.guild.icon else None,
     )
     return embed
 
 
 def build_ticket_embed(
+    guild: discord.Guild | None,
     author: discord.abc.User,
     cat_name: str,
     fields_summary: list[tuple[str, str]],
     claimed_by: int | None = None,
+    closed_by: int | None = None,
+    close_ts: int | None = None,
     cat_emoji: str = "🎫",
 ) -> discord.Embed:
-    status_line = (
-        f"🟢 Przejęty przez <@{claimed_by}> (widzi autor, <@{claimed_by}> oraz <@&{cfg.ROLE_TICKET_STAR}>)"
-        if claimed_by
-        else "🟣 Oczekuje na przejęcie (widoczny dla Administracji)"
-    )
+    now = now_pl()
+    if closed_by:
+        color = discord.Color(cfg.TICKET_COLOR_CLOSED)
+        status_text = f"🔴 **Zamknięty** przez <@{closed_by}>"
+        if close_ts:
+            status_text += f" • usunięcie <t:{close_ts}:R>"
+    elif claimed_by:
+        color = discord.Color(cfg.TICKET_COLOR_CLAIMED)
+        status_text = f"🟢 **Przejęty** przez <@{claimed_by}>"
+    else:
+        color = discord.Color(cfg.TICKET_COLOR_OPEN)
+        status_text = "🟣 **Oczekuje na administrację**"
+
     embed = discord.Embed(
-        title=f"{cat_emoji} Ticket • {cat_name}",
+        title=f"{cat_emoji}  {cat_name.upper()}",
         description=(
-            f"**Autor:** {author.mention} (`{author.id}`)\n"
-            f"**Status:** {status_line}\n"
-            f"**Otwarto:** `{now_pl().strftime('%d.%m.%Y %H:%M')}`"
+            f"╭ **Zgłoszenie w centrum pomocy {cfg.BRAND_NAME}**\n"
+            f"├ **Autor:** {author.mention} (`{author.id}`)\n"
+            f"├ **Status:** {status_text}\n"
+            f"╰ **Utworzono:** <t:{int(now.timestamp())}:f>"
         ),
-        color=discord.Color.blurple() if claimed_by else discord.Color.from_rgb(139, 92, 246),
-        timestamp=now_pl(),
+        color=color,
+        timestamp=now,
     )
+    embed.set_author(
+        name=f"{cfg.BRAND_NAME} • SYSTEM TICKETÓW",
+        icon_url=guild.icon.url if guild and guild.icon else None,
+    )
+
+    short_fields: list[tuple[str, str]] = []
+    long_fields: list[tuple[str, str]] = []
     for label, value in fields_summary:
-        embed.add_field(name=f"▸ {label}", value=value[:1024], inline=False)
-    embed.set_footer(text=f"ComboHub.pl • Max {cfg.MAX_OPEN_TICKETS_PER_USER} otwarte tickety na osobę")
+        clean_val = (value or "Brak").strip()
+        if len(clean_val) > 60 or any(k in label.lower() for k in ("opis", "wyjaśnienie", "sytuac", "problem", "pytanie", "błąd", "spraw")):
+            long_fields.append((label, clean_val))
+        else:
+            short_fields.append((label, clean_val))
+
+    for label, value in short_fields:
+        embed.add_field(name=f"▸ {label}", value=value[:1024], inline=True)
+
+    for label, value in long_fields:
+        embed.add_field(
+            name=f"📝 {label}",
+            value=_format_ticket_quote_block(value),
+            inline=False,
+        )
+
+    embed.set_footer(
+        text=f"{cfg.BRAND_NAME} • Max {cfg.MAX_TICKETS_PER_USER} tickety na osobę (usuwanie po {cfg.TICKET_CLOSE_DELAY_HOURS}h)",
+        icon_url=guild.icon.url if guild and guild.icon else None,
+    )
+    embed.set_thumbnail(url=author.display_avatar.url)
     return embed
 
 
@@ -529,11 +632,15 @@ async def _finalize_ticket_close(guild: discord.Guild, channel_id: int) -> None:
                 )
                 counts = await cur_cnt.fetchall()
 
-                if not transcript_sent:
-                    await conn.execute("UPDATE tickets SET transcript_sent = 1 WHERE channel_id = ?", (channel_id,))
-                    await conn.commit()
-
         ch = guild.get_channel(channel_id)
+        if ch is None:
+            try:
+                ch = await guild.fetch_channel(channel_id)
+            except discord.NotFound:
+                ch = None
+            except discord.HTTPException:
+                return
+
         ch_name = ch.name if isinstance(ch, discord.TextChannel) else f"ticket-{channel_id}"
 
         if not transcript_sent:
@@ -544,7 +651,7 @@ async def _finalize_ticket_close(guild: discord.Guild, channel_id: int) -> None:
             closer_obj = guild.get_member(closed_by) if closed_by else None
 
             embed = discord.Embed(
-                title=f"📁 Zamknięto ticket (po {cfg.TICKET_CLOSE_DELAY_HOURS}h) — {ch_name}",
+                title=f"📁 Usunięto ticket (po {cfg.TICKET_CLOSE_DELAY_HOURS}h) — {ch_name}",
                 description=(
                     f"**Kategoria:** {cat_emoji} `{cat_name}` (`{cat_key}`)\n"
                     f"**Autor:** <@{author_id}> (`{author_id}`)\n"
@@ -560,11 +667,33 @@ async def _finalize_ticket_close(guild: discord.Guild, channel_id: int) -> None:
                 embed.set_author(name=f"Zamknął: {closer_obj.display_name}", icon_url=closer_obj.display_avatar.url)
             await send_ticket_log(guild, embed, avatar_user=author_obj or closer_obj)
 
+            async with _db_lock:
+                async with _open_db() as conn:
+                    await conn.execute("UPDATE tickets SET transcript_sent = 1 WHERE channel_id = ?", (channel_id,))
+                    await conn.commit()
+
+        deleted_ok = False
         if isinstance(ch, discord.TextChannel):
             try:
                 await ch.delete(reason=f"Ticket zamknięty po {cfg.TICKET_CLOSE_DELAY_HOURS}h")
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                pass
+                deleted_ok = True
+            except discord.NotFound:
+                deleted_ok = True
+            except discord.Forbidden:
+                print(f"[WARN] Brak uprawnień do usunięcia kanału ticketu {channel_id}")
+                return
+            except discord.HTTPException as exc:
+                print(f"[WARN] Błąd HTTP podczas usuwania kanału ticketu {channel_id}: {exc}")
+                return
+        else:
+            deleted_ok = True
+
+        if deleted_ok:
+            async with _db_lock:
+                async with _open_db() as conn:
+                    await conn.execute("DELETE FROM ticket_messages WHERE channel_id = ?", (channel_id,))
+                    await conn.execute("DELETE FROM tickets WHERE channel_id = ?", (channel_id,))
+                    await conn.commit()
 
 
 # ---------------- KARTA PROPOZYCJI + GŁOSOWANIE ----------------
@@ -898,11 +1027,11 @@ class BaseTicketModal(discord.ui.Modal):
             return
         await _safe_defer(interaction, ephemeral=True)
 
-        open_count = await _count_open_tickets_for_user(interaction.user.id)
-        if open_count >= cfg.MAX_OPEN_TICKETS_PER_USER:
+        total, open_cnt, closed_cnt = await _get_user_ticket_counts(guild, interaction.user.id)
+        if total >= cfg.MAX_TICKETS_PER_USER:
             await _safe_followup(
                 interaction,
-                f"❌ Możesz mieć maksymalnie **{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety naraz. Zamknij obecne zgłoszenie przed utworzeniem nowego.",
+                _format_limit_block_message(total, open_cnt, closed_cnt),
                 ephemeral=True,
             )
             return
@@ -935,10 +1064,9 @@ class BaseTicketModal(discord.ui.Modal):
                 )
                 await conn.commit()
 
-        embed = build_ticket_embed(interaction.user, cat_name, fields_summary, claimed_by=None, cat_emoji=cat_emoji)
-        files = build_asset_files(embed, use_logo=False, use_banner=False, avatar_user=interaction.user)
+        embed = build_ticket_embed(guild, interaction.user, cat_name, fields_summary, claimed_by=None, cat_emoji=cat_emoji)
         mention_txt = f"{interaction.user.mention} {staff_role.mention}" if staff_role else interaction.user.mention
-        await channel.send(content=mention_txt, embed=embed, files=files, view=TicketControlsView())
+        await channel.send(content=mention_txt, embed=embed, view=TicketControlsView())
 
         log_embed = discord.Embed(
             title=f"🆕 Otwarto ticket — {channel.name}",
@@ -946,7 +1074,7 @@ class BaseTicketModal(discord.ui.Modal):
                 f"**Kategoria:** {cat_emoji} `{cat_name}` (`{self.cat_key}`)\n"
                 f"**Autor:** {interaction.user.mention} (`{interaction.user.id}`)\n"
                 f"**Kanał:** {channel.mention} (`{channel.id}`)\n"
-                f"**Aktywne tickety autora:** `{open_count + 1}/{cfg.MAX_OPEN_TICKETS_PER_USER}`"
+                f"**Limit autora:** `{total + 1}/{cfg.MAX_TICKETS_PER_USER}` (otwarte: `{open_cnt + 1}`, zamknięte: `{closed_cnt}`)"
             ),
             color=discord.Color.green(),
             timestamp=now_pl(),
@@ -975,8 +1103,8 @@ class ReportPlayerModal(BaseTicketModal, title="Zgłoś gracza"):
         await self.create_ticket(interaction, [
             ("Zgłaszający", f"`{self.reporter_nick.value}`"),
             ("Zgłaszany", f"`{self.target_nick.value}`"),
-            ("Opis sytuacji", self.situation.value),
             ("Dowód", self.proof.value),
+            ("Opis sytuacji", self.situation.value),
         ])
 
 
@@ -1035,8 +1163,8 @@ class BugModal(BaseTicketModal, title="Pytanie / Błąd"):
     async def on_submit(self, interaction: discord.Interaction):
         await self.create_ticket(interaction, [
             ("Nick", f"`{self.nick.value}`"),
-            ("Pytanie / Błąd", self.details.value),
             ("Dowód", self.proof.value),
+            ("Pytanie / Błąd", self.details.value),
         ])
 
 
@@ -1068,7 +1196,7 @@ class TicketControlsView(discord.ui.View):
     def is_staff(self, member: discord.Member) -> bool:
         return any(r.id in cfg.STAFF_TICKET_CLAIMERS for r in member.roles)
 
-    @discord.ui.button(label="Przejmij ticket", style=discord.ButtonStyle.primary, custom_id="ticket_claim")
+    @discord.ui.button(label="Przejmij ticket", style=discord.ButtonStyle.primary, emoji="📌", custom_id="ticket_claim")
     async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
             await _safe_reply(interaction, "❌ Tylko administracja może przejąć ticket.", ephemeral=True)
@@ -1121,8 +1249,18 @@ class TicketControlsView(discord.ui.View):
         cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
         if interaction.message and interaction.message.embeds:
             old_embed = interaction.message.embeds[0]
-            fields = [(f.name.removeprefix("▸ "), f.value) for f in old_embed.fields]
-            new_embed = build_ticket_embed(author_member or interaction.user, cat_name, fields, claimed_by=interaction.user.id, cat_emoji=cat_emoji)
+            fields = [
+                (f.name.removeprefix("▸ ").removeprefix("📝 ").strip(), f.value.replace("\n> ", "\n").removeprefix("> "))
+                for f in old_embed.fields
+            ]
+            new_embed = build_ticket_embed(
+                interaction.guild,
+                author_member or interaction.user,
+                cat_name,
+                fields,
+                claimed_by=interaction.user.id,
+                cat_emoji=cat_emoji,
+            )
             try:
                 await interaction.message.edit(embed=new_embed, view=self)
             except discord.HTTPException:
@@ -1154,7 +1292,7 @@ class TicketControlsView(discord.ui.View):
         )
         await send_ticket_log(interaction.guild, claim_log, avatar_user=author_member or interaction.user)
 
-    @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, custom_id="ticket_close")
+    @discord.ui.button(label="Zamknij ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="ticket_close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.user, discord.Member) or not self.is_staff(interaction.user):
             await _safe_reply(interaction, "❌ Tylko administracja może zamknąć ticket.", ephemeral=True)
@@ -1166,10 +1304,11 @@ class TicketControlsView(discord.ui.View):
             return
 
         now = now_pl()
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         today_str = now.strftime("%Y-%m-%d")
         cur_ym = ym_key(now)
-        close_dt = now + datetime.timedelta(hours=cfg.TICKET_CLOSE_DELAY_HOURS)
-        close_ts = int(close_dt.timestamp())
+        close_dt_utc = now_utc + datetime.timedelta(hours=cfg.TICKET_CLOSE_DELAY_HOURS)
+        close_ts = int(close_dt_utc.timestamp())
 
         async with _db_lock:
             async with _open_db() as conn:
@@ -1210,7 +1349,30 @@ class TicketControlsView(discord.ui.View):
         for item in self.children:
             if isinstance(item, discord.ui.Button):
                 item.disabled = True
-        if interaction.message:
+
+        cat_name, _, cat_emoji, _ = _ticket_cat_meta(cat_key)
+        author_member = interaction.guild.get_member(author_id)
+        if interaction.message and interaction.message.embeds:
+            old_embed = interaction.message.embeds[0]
+            fields = [
+                (f.name.removeprefix("▸ ").removeprefix("📝 ").strip(), f.value.replace("\n> ", "\n").removeprefix("> "))
+                for f in old_embed.fields
+            ]
+            closed_main_embed = build_ticket_embed(
+                interaction.guild,
+                author_member or interaction.user,
+                cat_name,
+                fields,
+                claimed_by=claimed_by,
+                closed_by=interaction.user.id,
+                close_ts=close_ts,
+                cat_emoji=cat_emoji,
+            )
+            try:
+                await interaction.message.edit(embed=closed_main_embed, view=self)
+            except discord.HTTPException:
+                pass
+        elif interaction.message:
             try:
                 await interaction.message.edit(view=self)
             except discord.HTTPException:
@@ -1258,17 +1420,21 @@ class TicketControlsView(discord.ui.View):
                 category=closed_cat if isinstance(closed_cat, discord.CategoryChannel) else interaction.channel.category,
                 overwrites=new_overwrites,
                 sync_permissions=False,
-                reason=f"Ticket zamknięty przez {interaction.user} — auto-zamknięcie za {cfg.TICKET_CLOSE_DELAY_HOURS}h",
+                reason=f"Ticket zamknięty przez {interaction.user} — auto-usunięcie za {cfg.TICKET_CLOSE_DELAY_HOURS}h",
             )
         except discord.HTTPException:
             pass
 
         close_embed = discord.Embed(
             title=f"🔒 Ticket zamknięty przez {interaction.user.display_name}",
-            description=f"Ticket zostanie usunięty za **{cfg.TICKET_CLOSE_DELAY_HOURS} godzin**.",
-            color=discord.Color.red(),
+            description=(
+                f"Ten kanał zostanie **automatycznie usunięty** <t:{close_ts}:R> (<t:{close_ts}:f>).\n"
+                f"Do tego czasu ten ticket **nadal wlicza się do Twojego limitu** ({cfg.MAX_TICKETS_PER_USER} tickety)."
+            ),
+            color=discord.Color(cfg.TICKET_COLOR_CLOSED),
             timestamp=now,
         )
+        close_embed.set_footer(text=f"{cfg.BRAND_NAME} • Auto-usuwanie po {cfg.TICKET_CLOSE_DELAY_HOURS}h")
         await interaction.channel.send(embed=close_embed)
 
         close_log = discord.Embed(
@@ -1285,7 +1451,7 @@ class TicketControlsView(discord.ui.View):
         await send_ticket_log(interaction.guild, close_log, avatar_user=interaction.user)
         await _safe_followup(
             interaction,
-            f"🔒 Ticket zamknięty przez {interaction.user.display_name}. Zostanie usunięty za **{cfg.TICKET_CLOSE_DELAY_HOURS} godzin**.",
+            f"🔒 Ticket zamknięty. Kanał zostanie całkowicie usunięty <t:{close_ts}:R>.",
             ephemeral=True,
         )
         asyncio.create_task(_sync_guild_stats_and_top(interaction.guild, run_day_rollover=False))
@@ -1307,11 +1473,11 @@ class TicketSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         if interaction.user:
-            open_count = await _count_open_tickets_for_user(interaction.user.id)
-            if open_count >= cfg.MAX_OPEN_TICKETS_PER_USER:
+            total, open_cnt, closed_cnt = await _get_user_ticket_counts(interaction.guild, interaction.user.id)
+            if total >= cfg.MAX_TICKETS_PER_USER:
                 await _safe_reply(
                     interaction,
-                    f"❌ Masz już **{open_count}/{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety. Zamknij jeden z nich przed otwarciem kolejnego.",
+                    _format_limit_block_message(total, open_cnt, closed_cnt),
                     ephemeral=True,
                 )
                 return
@@ -1674,7 +1840,7 @@ class OgloszenieModal(discord.ui.Modal, title="Nowe ogłoszenie — ComboHub.pl"
             timestamp=now_pl(),
         )
         embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-        embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%Y %H:%M')}")
+        embed.set_footer(text=f"{cfg.BRAND_NAME} • {now_pl().strftime('%d.%m.%Y %H:%M')}")
         files = build_asset_files(embed, use_logo=True, use_banner=baner)
         allowed = discord.AllowedMentions(everyone=True, roles=True, users=True)
         await interaction.channel.send(content=ping or None, embed=embed, files=files, allowed_mentions=allowed)
@@ -1701,7 +1867,7 @@ class ZmianyModal(discord.ui.Modal, title="Nowe zmiany na serwerze"):
             timestamp=now_pl(),
         )
         embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
-        embed.set_footer(text=f"ComboHub.pl • {now_pl().strftime('%d.%m.%y %H:%M')}")
+        embed.set_footer(text=f"{cfg.BRAND_NAME} • {now_pl().strftime('%d.%m.%y %H:%M')}")
         files = build_asset_files(embed, use_logo=True, use_banner=False)
         await ch.send(embed=embed, files=files)
         await _safe_reply(interaction, "✅ Wysłano zmiany.", ephemeral=True)
@@ -2267,7 +2433,15 @@ async def on_ready():
         weekly_reset_loop.start()
     print(f"[OK] IMAGE_EXEMPT_CHANNELS={sorted(_get_image_exempt_channels())}")
     print(f"[OK] CH_SUGGESTIONS={cfg.CH_SUGGESTIONS} | CAT_CLOSED_TICKETS={cfg.CAT_CLOSED_TICKETS}")
+    print(f"[OK] MAX_TICKETS_PER_USER={cfg.MAX_TICKETS_PER_USER} | TICKET_CLOSE_DELAY_HOURS={cfg.TICKET_CLOSE_DELAY_HOURS}")
     print(f"Zalogowano jako {bot.user} (CLIENT_ID={cfg.CLIENT_ID})")
+
+
+@bot.event
+async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
+    """Jeśli ktoś ręcznie skasuje kanał ticketu, od razu czyścimy go z bazy (brak duchów)."""
+    if channel.guild.id == cfg.MAIN_GUILD_ID:
+        await _cleanup_ghost_ticket(channel.id)
 
 
 @bot.event
@@ -2291,7 +2465,7 @@ async def on_member_join(member: discord.Member):
         embed = discord.Embed(
             title=f"👋 {member.display_name}",
             description=(
-                f"Witamy **{member_count}** gracza na naszym serwerze **COMBOHUB.PL**!\n"
+                f"Witamy **{member_count}** gracza na naszym serwerze **{cfg.BRAND_NAME}**!\n"
                 "Rozgość się — ekipa i społeczność czekają na Ciebie."
             ),
             color=discord.Color.purple(),
@@ -2299,7 +2473,7 @@ async def on_member_join(member: discord.Member):
         )
         embed.set_thumbnail(url=member.display_avatar.url)
         files = build_asset_files(embed, use_logo=False, use_banner=True)
-        embed.set_footer(text="ComboHub.pl")
+        embed.set_footer(text=cfg.BRAND_NAME)
         await ch.send(content=member.mention, embed=embed, files=files)
 
     created_pl = member.created_at.astimezone(PL_TZ)
@@ -2984,7 +3158,7 @@ async def panel(interaction: discord.Interaction, typ: str):
     t = typ.lower().strip()
     if t == "weryfikacja":
         embed = discord.Embed(
-            title="🛡️ WERYFIKACJA — COMBOHUB.PL",
+            title=f"🛡️ WERYFIKACJA — {cfg.BRAND_NAME}",
             description=(
                 "Kliknij przycisk poniżej, aby zweryfikować się na rangę **Gracz** i odblokować kanały serwera.\n\n"
                 "• dostęp do kanałów społecznościowych i ogłoszeń,\n"
@@ -2993,7 +3167,7 @@ async def panel(interaction: discord.Interaction, typ: str):
             ),
             color=discord.Color.green(),
         )
-        embed.set_footer(text="ComboHub.pl")
+        embed.set_footer(text=cfg.BRAND_NAME)
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=VerifyView())
         await _safe_followup(interaction, "Wysłano panel weryfikacji.", ephemeral=True)
@@ -3003,20 +3177,25 @@ async def panel(interaction: discord.Interaction, typ: str):
             name, desc, emoji, _ = _ticket_cat_meta(key)
             cat_lines.append(f"{emoji} **{name}** — {desc}")
         embed = discord.Embed(
-            title="🎫 TICKETY — CENTRUM POMOCY COMBOHUB.PL",
+            title=f"🎫 CENTRUM POMOCY — {cfg.BRAND_NAME}",
             description=(
-                "Wybierz kategorię z listy poniżej, aby otworzyć zgłoszenie.\n\n"
+                "Wybierz kategorię z listy poniżej, aby utworzyć prywatne zgłoszenie do administracji.\n\n"
                 + "\n".join(cat_lines)
-                + f"\n\nLimit: max **{cfg.MAX_OPEN_TICKETS_PER_USER}** otwarte tickety na osobę."
+                + f"\n\n> 🔒 **Limit:** max **{cfg.MAX_TICKETS_PER_USER}** tickety na osobę (otwarte + zamknięte).\n"
+                f"> ⏳ Zamknięty ticket usuwa się automatycznie po **{cfg.TICKET_CLOSE_DELAY_HOURS}h** — dopiero wtedy zwalnia się slot."
             ),
-            color=discord.Color.purple(),
+            color=discord.Color(cfg.TICKET_COLOR_OPEN),
+        )
+        embed.set_footer(
+            text=f"{cfg.BRAND_NAME} • System Ticketów",
+            icon_url=interaction.guild.icon.url if interaction.guild and interaction.guild.icon else None,
         )
         files = build_asset_files(embed, use_logo=True, use_banner=True)
         await interaction.channel.send(embed=embed, files=files, view=TicketPanelView())
         await _safe_followup(interaction, "Wysłano panel ticketów.", ephemeral=True)
     elif t == "media":
         embed = discord.Embed(
-            title="🎬 Złóż podanie na rangę medialną — ComboHub.pl",
+            title=f"🎬 Złóż podanie na rangę medialną — {cfg.BRAND_NAME}",
             description=cfg.MEDIA_REQUIREMENTS_TEXT,
             color=discord.Color.purple(),
         )
@@ -3178,3 +3357,6 @@ if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Brak DISCORD_TOKEN w .env")
     bot.run(TOKEN)
+```[cite: 13, 14, 15]
+
+Po podmianie plików zrestartuj bota i wyślij nowy panel przez `/panel tickety`, żeby odświeżył się opis i motyw.
